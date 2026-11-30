@@ -8,6 +8,7 @@ repository = "https://github.com/habibium/whatsapp-mcp"
 readme = "README.md"
 keywords = ["whatsapp", "mcp", "messaging", "cli"]
 categories = ["command-line-utilities", "network-programming"]
+include = ["src/**", "migrations/**", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1"
@@ -35,7 +36,7 @@ url = "2"
 webpki-roots = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "tracing-log"] }
-whatsapp-core = { path = "../whatsapp-core", features = ["schemars"] }
+whatsapp-core = { path = "../whatsapp-core", version = "0.1.0", features = ["schemars"] }
 whatsapp-rust = { version = "0.8.0", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client"] }
 whatsapp-rust-sqlite-storage = { version = "0.8.0", default-features = false, features = ["bundled-sqlite"] }
 

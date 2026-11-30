@@ -8,6 +8,7 @@ repository = "https://github.com/habibium/whatsapp-mcp"
 readme = "README.md"
 keywords = ["whatsapp", "messaging"]
 categories = ["api-bindings", "network-programming"]
+include = ["src/**", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1"
