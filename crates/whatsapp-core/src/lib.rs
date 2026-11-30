@@ -3,6 +3,7 @@
 //! Messages, history chunks, files and sending. No database and no web: each app stores what this
 //! reads and sends.
 
+pub mod contacts;
 pub mod device;
 pub mod history;
 pub mod media;

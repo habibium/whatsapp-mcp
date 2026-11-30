@@ -13,6 +13,8 @@ use crate::message::{Chat, Content, Reaction, Record, apply_reaction, chat_of_ji
 pub struct Imported {
     /// The chat it belongs to.
     pub chat: Chat,
+    /// Set when WhatsApp addressed the chat by LID, even if [`Imported::chat`] is a phone number.
+    pub lid: Option<String>,
     /// WhatsApp's id for it.
     pub message_id: String,
     /// Whether the account itself sent it.
@@ -32,12 +34,53 @@ pub struct Parsed {
     pub messages: Vec<Imported>,
     /// From 0 to 100, how much of the history the phone has sent with this chunk.
     pub progress: Option<u32>,
+    /// Edits, reactions and deletions whose message was not in this chunk.
+    pub deferred: Vec<Deferred>,
+}
+
+/// A change this chunk applies to a message that arrived in another chunk.
+#[derive(Debug)]
+pub enum Deferred {
+    /// A new text for `message_id`.
+    Edit {
+        /// The chat the message is in.
+        chat: Chat,
+        /// The LID WhatsApp used for the chat, when it addressed the chat that way.
+        lid: Option<String>,
+        /// The message that changed.
+        message_id: String,
+        /// The new text.
+        text: Option<String>,
+        /// Who the new text tags.
+        mentions: Vec<String>,
+    },
+    /// A reaction on `message_id`.
+    Reaction {
+        /// The chat the message is in.
+        chat: Chat,
+        /// The LID WhatsApp used for the chat, when it addressed the chat that way.
+        lid: Option<String>,
+        /// The message reacted to.
+        message_id: String,
+        /// Who reacted, and with what.
+        reaction: Reaction,
+    },
+    /// A deletion of `message_id`.
+    Revoke {
+        /// The chat the message is in.
+        chat: Chat,
+        /// The LID WhatsApp used for the chat, when it addressed the chat that way.
+        lid: Option<String>,
+        /// The message that was deleted.
+        message_id: String,
+    },
 }
 
 /// Reads a chunk's messages no older than `since`.
 ///
-/// `own` is how the owner is addressed, for quoting their messages. Edits and deletions apply to
-/// the messages of the same chunk; one whose message came in another chunk is dropped.
+/// `own` is how the owner is addressed, for quoting their messages. Edits, reactions and deletions
+/// in the same chunk are applied. One whose message came in another chunk is left in
+/// [`Parsed::deferred`].
 ///
 /// # Errors
 /// The bytes aren't a history sync, or they don't decompress.
@@ -45,12 +88,13 @@ pub fn parse(compressed: &[u8], since: Option<DateTime<Utc>>, own: &str) -> Resu
     let mut stream = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
     let mut conversation = wa::Conversation::default();
     let mut messages = Vec::new();
+    let mut deferred = Vec::new();
     let now = Utc::now();
     while stream
         .next_conversation_into(&mut conversation)
         .map_err(|error| error.to_string())?
     {
-        let Some(chat) = conversation_chat(&conversation) else {
+        let Some((chat, lid)) = conversation_chat(&conversation) else {
             continue;
         };
         let mut kept: Vec<Imported> = Vec::new();
@@ -68,10 +112,10 @@ pub fn parse(compressed: &[u8], since: Option<DateTime<Utc>>, own: &str) -> Resu
                         .expires_at
                         .is_some_and(|expires_at| expires_at <= now);
                     if !too_old && !gone {
-                        kept.push(Imported {
-                            chat: chat.clone(),
-                            ..*message
-                        });
+                        let mut imported = *message;
+                        imported.chat = chat.clone();
+                        imported.lid.clone_from(&lid);
+                        kept.push(imported);
                     }
                 }
                 Some(Entry::Edit(message_id, text, mentions)) => {
@@ -92,6 +136,14 @@ pub fn parse(compressed: &[u8], since: Option<DateTime<Utc>>, own: &str) -> Resu
                 message.body.text = text;
                 message.body.mentions = mentions;
                 message.body.edited = true;
+            } else {
+                deferred.push(Deferred::Edit {
+                    chat: chat.clone(),
+                    lid: lid.clone(),
+                    message_id,
+                    text,
+                    mentions,
+                });
             }
         }
         for (message_id, reaction) in reactions {
@@ -100,17 +152,36 @@ pub fn parse(compressed: &[u8], since: Option<DateTime<Utc>>, own: &str) -> Resu
                 .find(|message| message.message_id == message_id)
             {
                 message.body.react(reaction);
+            } else {
+                deferred.push(Deferred::Reaction {
+                    chat: chat.clone(),
+                    lid: lid.clone(),
+                    message_id,
+                    reaction,
+                });
             }
         }
-        messages.extend(
-            kept.into_iter()
-                .filter(|message| !removed.contains(&message.message_id)),
-        );
+        for message_id in removed {
+            if let Some(index) = kept
+                .iter()
+                .position(|message| message.message_id == message_id)
+            {
+                kept.remove(index);
+            } else {
+                deferred.push(Deferred::Revoke {
+                    chat: chat.clone(),
+                    lid: lid.clone(),
+                    message_id,
+                });
+            }
+        }
+        messages.extend(kept);
     }
     let rest = stream.remainder().map_err(|error| error.to_string())?;
     Ok(Parsed {
         messages,
         progress: rest.progress,
+        deferred,
     })
 }
 
@@ -221,6 +292,7 @@ fn read_entry(info: &wa::WebMessageInfo, chat_jid: &str, own: &str) -> Option<En
     let name = info.push_name.as_deref().map_or("", str::trim);
     Some(Entry::Message(Box::new(Imported {
         chat: Chat::Number(String::new()),
+        lid: None,
         message_id: message_id.to_owned(),
         from_me,
         sent_at,
@@ -241,20 +313,22 @@ fn read_entry(info: &wa::WebMessageInfo, chat_jid: &str, own: &str) -> Option<En
     })))
 }
 
-/// The chat a conversation is with: its number when WhatsApp gave one beside a LID.
-fn conversation_chat(conversation: &wa::Conversation) -> Option<Chat> {
+/// The chat a conversation is with, and the LID when WhatsApp addressed it that way.
+///
+/// A direct chat named by LID becomes the phone number when the chunk carried one beside it.
+fn conversation_chat(conversation: &wa::Conversation) -> Option<(Chat, Option<String>)> {
     let jid = conversation.id.parse::<Jid>().ok()?;
-    match chat_of_jid(&jid)? {
-        Chat::Lid(lid) => Some(
-            conversation
-                .pn_jid
-                .as_deref()
-                .and_then(|pn| pn.parse::<Jid>().ok())
-                .filter(|pn| pn.server.is_pn_family())
-                .map_or(Chat::Lid(lid), |pn| Chat::Number(pn.user.to_string())),
-        ),
-        chat => Some(chat),
-    }
+    let lid = jid.server.is_lid_family().then(|| jid.user.to_string());
+    let chat = match chat_of_jid(&jid)? {
+        Chat::Lid(lid) => conversation
+            .pn_jid
+            .as_deref()
+            .and_then(|pn| pn.parse::<Jid>().ok())
+            .filter(|pn| pn.server.is_pn_family())
+            .map_or(Chat::Lid(lid), |pn| Chat::Number(pn.user.to_string())),
+        chat => chat,
+    };
+    Some((chat, lid))
 }
 
 /// When a disappearing message's timer ends.
@@ -277,7 +351,7 @@ mod tests {
     use flate2::{Compression, write::ZlibEncoder};
     use whatsapp_rust::{prelude::wa, waproto};
 
-    use super::parse;
+    use super::{Deferred, parse};
     use crate::message::{Chat, Kind};
 
     const ADA: &str = "8801700000001";
@@ -462,7 +536,10 @@ mod tests {
 
         // WhatsApp named the chat by LID and gave the number beside it
         assert_eq!(gold.chat, Chat::Number(BOB.to_owned()));
+        assert_eq!(gold.lid.as_deref(), Some("111"));
+        assert_eq!(hello.lid, None);
         assert_eq!(meeting.chat, Chat::Group(GROUP.to_owned()));
+        assert_eq!(meeting.lid, None);
         assert_eq!(meeting.body.sender_jid, "222@lid");
         assert_eq!(meeting.body.sender_number, None);
     }
@@ -477,6 +554,33 @@ mod tests {
                 .iter()
                 .any(|message| message.message_id == "A6")
         );
+    }
+
+    #[test]
+    fn a_revoke_for_another_chunk_is_kept_aside() {
+        use wa::message::protocol_message::Type;
+
+        let now = Utc::now();
+        let chunk = compressed(
+            vec![conversation(
+                &format!("{ADA}@s.whatsapp.net"),
+                None,
+                vec![entry(
+                    "R1",
+                    false,
+                    None,
+                    now,
+                    Some(protocol(Type::REVOKE, "EARLIER", None)),
+                )],
+            )],
+            10,
+        );
+        let parsed = parse(&chunk, None, "").unwrap();
+        assert!(parsed.messages.is_empty());
+        assert!(matches!(
+            parsed.deferred.as_slice(),
+            [Deferred::Revoke { message_id, .. }] if message_id == "EARLIER"
+        ));
     }
 
     #[test]
