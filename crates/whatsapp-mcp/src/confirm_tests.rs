@@ -3,20 +3,20 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use rmcp::{
-    ClientHandler, ServiceExt as _,
+    ClientHandler, ClientServiceExt as _, ServiceExt as _,
     model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ElicitRequestParams,
-        ElicitResult, ElicitationAction, Implementation, InitializeRequestParams, JsonObject,
-        ProtocolVersion,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities,
+        ElicitRequestParams, ElicitResult, ElicitationAction, Implementation,
+        InitializeRequestParams, InputRequest, InputResponses, JsonObject, ProtocolVersion,
     },
-    service::{RequestContext, RoleClient},
+    service::{ClientLifecycleMode, RequestContext, RoleClient, RunningService},
 };
 use tokio::sync::{Mutex, watch};
 
 use crate::{
     capture::Inbox,
     client::{Handle, LinkState},
-    config::Config,
+    config::{Config, SendMode},
     db,
     gate::Gap,
     mcp::{McpServer, Sending},
@@ -45,7 +45,7 @@ impl ClientHandler for Asking {
     }
 
     fn get_info(&self) -> InitializeRequestParams {
-        client_info(true)
+        client_info(true, ProtocolVersion::V_2025_11_25)
     }
 }
 
@@ -53,18 +53,34 @@ struct Silent;
 
 impl ClientHandler for Silent {
     fn get_info(&self) -> InitializeRequestParams {
-        client_info(false)
+        client_info(false, ProtocolVersion::V_2025_11_25)
     }
 }
 
-fn client_info(elicit: bool) -> InitializeRequestParams {
+struct Modern;
+
+impl ClientHandler for Modern {
+    fn get_info(&self) -> InitializeRequestParams {
+        client_info(true, ProtocolVersion::V_2026_07_28)
+    }
+}
+
+struct ModernSilent;
+
+impl ClientHandler for ModernSilent {
+    fn get_info(&self) -> InitializeRequestParams {
+        client_info(false, ProtocolVersion::V_2026_07_28)
+    }
+}
+
+fn client_info(elicit: bool, version: ProtocolVersion) -> InitializeRequestParams {
     let capabilities = if elicit {
         ClientCapabilities::builder().enable_elicitation().build()
     } else {
         ClientCapabilities::builder().build()
     };
     InitializeRequestParams::new(capabilities, Implementation::new("test", "0"))
-        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .with_protocol_version(version)
 }
 
 struct Temp {
@@ -73,8 +89,10 @@ struct Temp {
 
 impl Temp {
     fn new() -> Self {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "whatsapp-mcp-confirm-{}-{}",
+            "whatsapp-mcp-confirm-{}-{}-{n}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -92,6 +110,10 @@ impl Drop for Temp {
 }
 
 async fn linked(recorder: Arc<Recorder>) -> (McpServer, Temp) {
+    linked_with(recorder, Config::default()).await
+}
+
+async fn linked_with(recorder: Arc<Recorder>, config: Config) -> (McpServer, Temp) {
     let temp = Temp::new();
     let mut paths = Paths::resolve(Some(temp.root.clone()), None).unwrap();
     paths.prepare().unwrap();
@@ -107,7 +129,7 @@ async fn linked(recorder: Arc<Recorder>) -> (McpServer, Temp) {
     );
     let server = McpServer::new(
         Handle::new(status_rx),
-        Arc::new(Config::default()),
+        Arc::new(config),
         paths.root().to_path_buf(),
         Store::new(&database),
         client_rx,
@@ -118,7 +140,8 @@ async fn linked(recorder: Arc<Recorder>) -> (McpServer, Temp) {
             gap: Gap::Fixed(Duration::ZERO),
             config_path: paths.config(),
         },
-    );
+    )
+    .unwrap();
     (server, temp)
 }
 
@@ -154,6 +177,16 @@ async fn exchange<C: ClientHandler>(client: C, recorder: Arc<Recorder>) -> CallT
         .unwrap();
     drop(running);
     result
+}
+
+#[tokio::test]
+async fn instructions_name_both_ways_of_asking() {
+    let (server, _temp) = linked(Arc::new(Recorder::new())).await;
+    let text = rmcp::ServerHandler::get_info(&server)
+        .instructions
+        .unwrap_or_default();
+    assert!(text.contains("2026-07-28"), "{text}");
+    assert!(text.contains("elicitation"), "{text}");
 }
 
 #[tokio::test]
@@ -210,4 +243,392 @@ async fn a_client_that_cannot_ask_is_refused() {
     })
     .await;
     done.expect("the refusal tripped the timeout");
+}
+
+struct Session<C: ClientHandler> {
+    client: RunningService<RoleClient, C>,
+    // Discover does not finish `serve` until the first tool call, so the server
+    // runs in its own task. Dropping the handle stops it.
+    server: tokio::task::JoinHandle<Result<(), String>>,
+    // The directory has to outlive the server.
+    temp: Temp,
+}
+
+impl<C: ClientHandler> Session<C> {
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the server session has to live until the client finishes its calls"
+    )]
+    async fn open(
+        handler: C,
+        lifecycle: ClientLifecycleMode,
+        config: Config,
+    ) -> (Self, Arc<Recorder>) {
+        let recorder = Arc::new(Recorder::new());
+        let (server, temp) = linked_with(Arc::clone(&recorder), config).await;
+        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let running = server
+                .serve((server_read, server_write))
+                .await
+                .map_err(|error| error.to_string())?;
+            let _ = running.waiting().await;
+            Ok(())
+        });
+        let client = handler
+            .serve_with_lifecycle((client_read, client_write), lifecycle)
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+        (
+            Self {
+                client,
+                server,
+                temp,
+            },
+            recorder,
+        )
+    }
+}
+
+impl<C: ClientHandler> Drop for Session<C> {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn modern() -> ClientLifecycleMode {
+    ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    }
+}
+
+fn legacy() -> ClientLifecycleMode {
+    ClientLifecycleMode::Initialize
+}
+
+fn asked(response: CallToolResponse) -> (String, String, String) {
+    let CallToolResponse::InputRequired(required) = response else {
+        panic!("expected input_required, got {response:?}");
+    };
+    let requests = required.input_requests.expect("input requests");
+    let (key, request) = requests.into_iter().next().expect("one request");
+    let InputRequest::Elicitation(elicit) = request else {
+        panic!("expected elicitation");
+    };
+    let ElicitRequestParams::FormElicitationParams { message, .. } = elicit.params else {
+        panic!("expected a form");
+    };
+    let state = required.request_state.expect("request state");
+    (key, message, state)
+}
+
+fn retry(key: &str, state: &str, action: &str, arguments: JsonObject) -> CallToolRequestParams {
+    let mut responses = InputResponses::new();
+    responses.insert(key.to_owned(), serde_json::json!({ "action": action }));
+    CallToolRequestParams::new("send_message")
+        .with_arguments(arguments)
+        .with_input_responses(responses)
+        .with_request_state(state.to_owned())
+}
+
+fn complete(response: CallToolResponse) -> CallToolResult {
+    let CallToolResponse::Complete(result) = response else {
+        panic!("expected a completed tool call, got {response:?}");
+    };
+    result
+}
+
+fn error_text(result: &CallToolResult) -> String {
+    serde_json::to_string(result).unwrap()
+}
+
+#[tokio::test]
+async fn a_2026_client_confirms_through_mrtr_and_a_replay_is_refused() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (session, recorder) = Session::open(Modern, modern(), Config::default()).await;
+        let first = session
+            .client
+            .call_tool_once(CallToolRequestParams::new("send_message").with_arguments(send_args()))
+            .await
+            .unwrap();
+        let (key, prompt, state) = asked(first);
+        assert!(prompt.contains("Send this message to"), "{prompt}");
+        assert!(prompt.contains("See you at 5"), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+
+        let sent = complete(
+            session
+                .client
+                .call_tool_once(retry(&key, &state, "accept", send_args()))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(sent.is_error, Some(true), "{sent:?}");
+        assert_eq!(sent.structured_content.expect("sent")["status"], "sent");
+        assert_eq!(recorder.calls(), 1);
+
+        let replay = complete(
+            session
+                .client
+                .call_tool_once(retry(&key, &state, "accept", send_args()))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(replay.is_error, Some(true), "{replay:?}");
+        let text = error_text(&replay);
+        assert!(text.contains("already used"), "{text}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the MRTR round tripped the timeout");
+}
+
+#[tokio::test]
+async fn mrtr_decline_and_cancel_send_nothing() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        for action in ["decline", "cancel"] {
+            let (session, recorder) = Session::open(Modern, modern(), Config::default()).await;
+            let first = session
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("send_message").with_arguments(send_args()),
+                )
+                .await
+                .unwrap();
+            let (key, _, state) = asked(first);
+            let result = complete(
+                session
+                    .client
+                    .call_tool_once(retry(&key, &state, action, send_args()))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            let text = error_text(&result);
+            let needle = if action == "decline" {
+                "declined"
+            } else {
+                "cancelled"
+            };
+            assert!(text.contains(needle), "{text}");
+            assert_eq!(recorder.calls(), 0);
+            drop(session);
+        }
+    })
+    .await;
+    done.expect("decline and cancel tripped the timeout");
+}
+
+#[tokio::test]
+async fn mrtr_refuses_a_state_for_different_arguments() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let (session, recorder) = Session::open(Modern, modern(), Config::default()).await;
+        let first = session
+            .client
+            .call_tool_once(CallToolRequestParams::new("send_message").with_arguments(send_args()))
+            .await
+            .unwrap();
+        let (key, _, state) = asked(first);
+        let mut other = send_args();
+        other.insert("message".to_owned(), serde_json::json!("a different text"));
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry(&key, &state, "accept", other))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("isn't valid"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the mismatched confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn mrtr_refuses_an_expired_state() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let (session, recorder) = Session::open(Modern, modern(), Config::default()).await;
+        let key = std::fs::read(crate::confirm::key_path(&session.temp.root)).unwrap();
+        let codec = rmcp::model::RequestStateCodec::try_new(key).unwrap();
+        let arguments = send_args();
+        let data = crate::confirm::binding("send_message", &arguments).unwrap();
+        let sealed = codec
+            .seal_json_with(
+                &serde_json::json!({ "id": "expired" }),
+                &rmcp::model::SealOptions::new()
+                    .associated_data(&data)
+                    .ttl(Duration::from_millis(1)),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry("confirm", &sealed, "accept", arguments))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("isn't valid"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the expired confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn mrtr_refuses_a_forged_state() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let (session, recorder) = Session::open(Modern, modern(), Config::default()).await;
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry("confirm", "forged", "accept", send_args()))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("isn't valid"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the forged confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_2026_client_that_cannot_ask_is_refused() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let (session, recorder) = Session::open(ModernSilent, modern(), Config::default()).await;
+        let result = complete(
+            session
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("send_message").with_arguments(send_args()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("can't ask"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the silent 2026 client tripped the timeout");
+}
+
+#[tokio::test]
+async fn get_status_names_how_this_client_is_asked() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (modern_session, _) = Session::open(Modern, modern(), Config::default()).await;
+        let modern_status = modern_session
+            .client
+            .call_tool(CallToolRequestParams::new("get_status"))
+            .await
+            .unwrap();
+        assert_eq!(
+            modern_status.structured_content.expect("status")["confirmation"],
+            "mrtr"
+        );
+        drop(modern_session);
+
+        let (legacy_session, _) = Session::open(
+            Asking {
+                action: ElicitationAction::Accept,
+                seen: Arc::new(Mutex::new(String::new())),
+            },
+            legacy(),
+            Config::default(),
+        )
+        .await;
+        let legacy_status = legacy_session
+            .client
+            .call_tool(CallToolRequestParams::new("get_status"))
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy_status.structured_content.expect("status")["confirmation"],
+            "elicitation"
+        );
+        drop(legacy_session);
+
+        let (silent, _) = Session::open(Silent, legacy(), Config::default()).await;
+        let silent_status = silent
+            .client
+            .call_tool(CallToolRequestParams::new("get_status"))
+            .await
+            .unwrap();
+        assert_eq!(
+            silent_status.structured_content.expect("status")["confirmation"],
+            "can't ask"
+        );
+        drop(silent);
+    })
+    .await;
+    done.expect("get_status tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_destructive_action_asks_through_mrtr() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let config = Config {
+            destructive: true,
+            ..Config::default()
+        };
+        let (session, recorder) = Session::open(Modern, modern(), config).await;
+        let mut arguments = JsonObject::new();
+        arguments.insert(
+            "jid".to_owned(),
+            serde_json::json!("120363000000000000@g.us"),
+        );
+        let response = session
+            .client
+            .call_tool_once(CallToolRequestParams::new("leave_group").with_arguments(arguments))
+            .await
+            .unwrap();
+        let (_, prompt, _) = asked(response);
+        assert!(prompt.contains("Leave"), "{prompt}");
+        assert!(prompt.contains("can't be undone"), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the destructive confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn allow_sends_without_asking_a_2026_client() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let config = Config {
+            send: SendMode::Allow,
+            ..Config::default()
+        };
+        let (session, recorder) = Session::open(Modern, modern(), config).await;
+        let result = complete(
+            session
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("send_message").with_arguments(send_args()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the allowed send tripped the timeout");
 }

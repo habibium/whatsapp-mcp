@@ -283,6 +283,19 @@ impl Store {
             .await
     }
 
+    /// Spends `id` until `expires_at_ms`. True the first time, false when it was already spent.
+    pub async fn spend_confirmation(
+        &self,
+        id: String,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        self.write(move |connection| {
+            spend_confirmation(connection, &id, expires_at_ms, now_ms).map_err(db)
+        })
+        .await
+    }
+
     /// A kept message with this id in one of `chats`.
     pub async fn find_message(
         &self,
@@ -1208,6 +1221,26 @@ fn latest_send(connection: &mut SqliteConnection) -> Result<Option<i64>, diesel:
         .last)
 }
 
+fn spend_confirmation(
+    connection: &mut SqliteConnection,
+    id: &str,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> Result<bool, diesel::result::Error> {
+    connection.transaction(|connection| {
+        sql_query("DELETE FROM confirmations WHERE expires_at <= ?")
+            .bind::<BigInt, _>(now_ms)
+            .execute(connection)?;
+        let inserted = sql_query(
+            "INSERT INTO confirmations (id, expires_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(expires_at_ms)
+        .execute(connection)?;
+        Ok(inserted == 1)
+    })
+}
+
 fn record_send(connection: &mut SqliteConnection, at_ms: i64) -> Result<(), diesel::result::Error> {
     sql_query("DELETE FROM sends WHERE sent_at < ?")
         .bind::<BigInt, _>(at_ms - 2 * DAY_MS)
@@ -1711,6 +1744,32 @@ mod tests {
         let counts = store.send_counts(at).await.unwrap();
         assert_eq!(counts.minute_count, 1);
         assert_eq!(counts.day_count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_id_is_spent_once_until_it_expires() {
+        let dir = TempDir::new();
+        let database = db::open(dir.paths()).await.unwrap();
+        let store = Store::new(&database);
+        let now = 1_000_000;
+        assert!(
+            store
+                .spend_confirmation("a".into(), now + 10, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .spend_confirmation("a".into(), now + 10, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .spend_confirmation("a".into(), now + 10, now + 10)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

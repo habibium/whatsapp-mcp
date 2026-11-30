@@ -92,7 +92,7 @@ async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> a
             gap: crate::gate::Gap::Random,
             config_path: paths.config(),
         },
-    );
+    )?;
     let listener = socket::listen(&paths, server.clone(), Arc::clone(&sessions), shutdown_rx)?;
     match mode {
         Mode::Stdio => {

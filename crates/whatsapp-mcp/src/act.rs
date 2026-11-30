@@ -4,7 +4,10 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use rmcp::{
-    model::{ElicitRequestParams, ElicitationAction, ElicitationSchema},
+    model::{
+        ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, InputRequest,
+        InputRequests, InputRequiredResult,
+    },
     service::{ElicitationMode, Peer, RoleServer},
 };
 use schemars::JsonSchema;
@@ -21,6 +24,7 @@ use crate::{
     audio::{self, AudioPlan},
     capture::Inbox,
     config::Config,
+    confirm::{self, Sealer},
     fetch,
     gate::{self, Class, Gap, Policy, Verdict, Windows},
     store::{self, Store},
@@ -34,6 +38,8 @@ pub enum ToolFail {
     Sentence(String),
     /// `rejected` or `unconfirmed`, with the same shape as a success.
     Report(SendReport),
+    /// The client has to confirm, then call the tool again.
+    Pending(Box<InputRequiredResult>),
 }
 
 /// What a sending tool returns when WhatsApp answered.
@@ -340,6 +346,8 @@ pub struct Act<'a> {
     pub gap: Gap,
     /// The client, which may be able to ask the user.
     pub peer: &'a Peer<RoleServer>,
+    /// Signs the confirmation a 2026 client echoes back.
+    pub sealer: &'a Sealer,
     /// The linked number, when it is known.
     pub number: Option<String>,
 }
@@ -1121,11 +1129,10 @@ impl Act<'_> {
         prompt: &str,
         op: Op,
     ) -> Result<Outcome, ToolFail> {
-        if let Verdict::Stop(message) = screen(self, class, recipient) {
-            return Err(ToolFail::Sentence(message));
-        }
-        if matches!(screen(self, class, recipient), Verdict::Ask) {
-            self.confirm(prompt).await?;
+        match screen(self, class, recipient) {
+            Verdict::Stop(message) => return Err(ToolFail::Sentence(message)),
+            Verdict::Ask => self.confirm(prompt).await?,
+            Verdict::Open => {}
         }
         let _guard = self.send_lock.lock().await;
         let now = Utc::now();
@@ -1154,40 +1161,103 @@ impl Act<'_> {
     }
 
     async fn confirm(&self, prompt: &str) -> Result<(), ToolFail> {
-        if !can_ask(self.peer) {
-            return Err(ToolFail::Sentence(gate::needs_confirmation(
-                &self.config_path.display().to_string(),
-            )));
+        match confirm::ROUND.try_with(Clone::clone) {
+            Ok(round) if round.channel == confirm::Channel::Mrtr => {
+                self.ask_mrtr(prompt, &round).await
+            }
+            Ok(round) if round.channel == confirm::Channel::CantAsk => Err(self.cant_ask()),
+            Ok(_) | Err(_) => self.elicit(prompt).await,
         }
+    }
+
+    async fn ask_mrtr(&self, prompt: &str, round: &confirm::Round) -> Result<(), ToolFail> {
+        let state = round.state.as_deref().filter(|state| !state.is_empty());
+        let response = round
+            .responses
+            .as_ref()
+            .and_then(|responses| responses.get(confirm::REQUEST_KEY));
+        match (state, response) {
+            (None, None) => self.fresh_ask(prompt, round),
+            (Some(state), Some(raw)) => self.resume(state, raw, round).await,
+            _ => Err(sentence(gate::NOT_VALID)),
+        }
+    }
+
+    fn fresh_ask(&self, prompt: &str, round: &confirm::Round) -> Result<(), ToolFail> {
+        let params = self.form_params(prompt)?;
+        let state = self
+            .sealer
+            .issue(&round.tool, &round.arguments)
+            .map_err(|_| sentence("Couldn't ask for confirmation."))?;
+        let mut requests = InputRequests::new();
+        requests.insert(
+            confirm::REQUEST_KEY.to_owned(),
+            InputRequest::Elicitation(ElicitRequest::new(params)),
+        );
+        Err(ToolFail::Pending(Box::new(InputRequiredResult::new(
+            Some(requests),
+            Some(state),
+        ))))
+    }
+
+    async fn resume(
+        &self,
+        state: &str,
+        raw: &serde_json::Value,
+        round: &confirm::Round,
+    ) -> Result<(), ToolFail> {
+        let id = match self.sealer.open(state, &round.tool, &round.arguments) {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::debug!("confirmation state rejected: {error}");
+                return Err(sentence(gate::NOT_VALID));
+            }
+        };
+        let action = match serde_json::from_value::<rmcp::model::ElicitResult>(raw.clone()) {
+            Ok(result) => result.action,
+            Err(_) => return Err(sentence(gate::NOT_VALID)),
+        };
+        let now = Utc::now().timestamp_millis();
+        let fresh = self
+            .store
+            .spend_confirmation(id, now.saturating_add(confirm::TTL_MS), now)
+            .await
+            .map_err(|_| store_failed())?;
+        if !fresh {
+            return Err(sentence(gate::ALREADY_USED));
+        }
+        decided(&action)
+    }
+
+    async fn elicit(&self, prompt: &str) -> Result<(), ToolFail> {
+        if !legacy_form(self.peer) {
+            return Err(self.cant_ask());
+        }
+        let params = self.form_params(prompt)?;
+        let result = self
+            .peer
+            .create_elicitation(params)
+            .await
+            .map_err(|_| self.cant_ask())?;
+        decided(&result.action)
+    }
+
+    fn form_params(&self, prompt: &str) -> Result<ElicitRequestParams, ToolFail> {
         let schema = ElicitationSchema::builder()
             .optional_bool("go_ahead", false)
             .build()
-            .map_err(|_| {
-                ToolFail::Sentence(gate::needs_confirmation(
-                    &self.config_path.display().to_string(),
-                ))
-            })?;
-        let result = self
-            .peer
-            .create_elicitation(ElicitRequestParams::FormElicitationParams {
-                meta: None,
-                message: prompt.to_owned(),
-                requested_schema: schema,
-            })
-            .await
-            .map_err(|_| {
-                ToolFail::Sentence(gate::needs_confirmation(
-                    &self.config_path.display().to_string(),
-                ))
-            })?;
-        match result.action {
-            ElicitationAction::Accept => Ok(()),
-            ElicitationAction::Decline => Err(sentence(gate::DECLINED)),
-            ElicitationAction::Cancel => Err(sentence(gate::CANCELLED)),
-            _ => Err(ToolFail::Sentence(gate::needs_confirmation(
-                &self.config_path.display().to_string(),
-            ))),
-        }
+            .map_err(|_| self.cant_ask())?;
+        Ok(ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: prompt.to_owned(),
+            requested_schema: schema,
+        })
+    }
+
+    fn cant_ask(&self) -> ToolFail {
+        ToolFail::Sentence(gate::needs_confirmation(
+            &self.config_path.display().to_string(),
+        ))
     }
 
     async fn label(&self, target: &Target) -> Result<String, ToolFail> {
@@ -1315,14 +1385,35 @@ fn screen(act: &Act<'_>, class: Class, recipient: &str) -> Verdict {
         allow: &act.config.allow_send_to,
         recipient,
         class,
-        can_ask: can_ask(act.peer),
+        can_ask: ask_channel(act).can_ask(),
         config_path: &path,
     })
 }
 
-fn can_ask(peer: &Peer<RoleServer>) -> bool {
+fn ask_channel(act: &Act<'_>) -> confirm::Channel {
+    confirm::ROUND
+        .try_with(|round| round.channel)
+        .unwrap_or_else(|_| {
+            let info = act.peer.peer_info();
+            confirm::channel(
+                info.as_ref().map(|info| &info.protocol_version),
+                info.as_ref().map(|info| &info.capabilities),
+            )
+        })
+}
+
+fn legacy_form(peer: &Peer<RoleServer>) -> bool {
     peer.supported_elicitation_modes()
         .contains(&ElicitationMode::Form)
+}
+
+fn decided(action: &ElicitationAction) -> Result<(), ToolFail> {
+    match action {
+        ElicitationAction::Accept => Ok(()),
+        ElicitationAction::Decline => Err(sentence(gate::DECLINED)),
+        ElicitationAction::Cancel => Err(sentence(gate::CANCELLED)),
+        _ => Err(sentence(gate::NOT_VALID)),
+    }
 }
 
 fn windows_of(counts: store::SendCounts) -> Windows {

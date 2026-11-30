@@ -17,6 +17,10 @@ use crate::config::SendMode;
 pub const DECLINED: &str = "You declined it, so nothing was sent.";
 /// You cancelled it, so nothing was sent.
 pub const CANCELLED: &str = "You cancelled it, so nothing was sent.";
+/// The confirmation didn't check out, so nothing was sent.
+pub const NOT_VALID: &str = "That confirmation isn't valid, so nothing was sent.";
+/// That confirmation was already used, so nothing was sent.
+pub const ALREADY_USED: &str = "That confirmation was already used, so nothing was sent.";
 
 const MINUTE: TimeDelta = TimeDelta::seconds(60);
 const DAY: TimeDelta = TimeDelta::hours(24);

@@ -9,6 +9,7 @@ mod capture;
 mod cli;
 mod client;
 mod config;
+mod confirm;
 mod db;
 mod fetch;
 mod gate;
