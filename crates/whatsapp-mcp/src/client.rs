@@ -209,13 +209,14 @@ pub async fn spawn_bot(
                 {
                     acks.settle(&ack.id, ack.error.clone());
                 }
-                if let Some(notice) = notice_of(&event, &client) {
-                    if matches!(notice, Notice::Connected(_)) {
-                        if let Some(number) = number_of(&client) {
-                            inbox.set_number(&number);
-                        }
-                        inbox.on_connected(Arc::clone(&client));
+                if let Event::Connected(_) = event.as_ref() {
+                    if let Some(number) = number_of(&client) {
+                        inbox.set_number(&number);
                     }
+                    inbox.mark_unavailable(Arc::clone(&client));
+                    inbox.on_connected(Arc::clone(&client));
+                }
+                if let Some(notice) = notice_of(&event, &client) {
                     let _ = sender.send(notice);
                 }
             }
@@ -457,6 +458,13 @@ async fn drive_once(
     let Running { handle, events } = running;
     drop(events);
     let _ = clients.send(None);
+    // Tasks spawned for this client hold it, and the store stays taken until they drop it.
+    // The capture tasks take the same write lock a history hook needs in order to finish.
+    if *stop.borrow() {
+        inbox.shutdown().await;
+    } else {
+        inbox.abort_live().await;
+    }
     stop_bot(handle).await;
     outcome
 }
@@ -551,16 +559,7 @@ fn notice_of(event: &Event, client: &Arc<Client>) -> Option<Notice> {
         Event::PairingCodeError(_) | Event::PairError(_) => Notice::PairFailed,
         Event::PairingQrCodesExhausted(_) => Notice::QrExhausted,
         Event::PairSuccess(paired) => Notice::Paired(paired.id.user.to_string()),
-        Event::Connected(_) => {
-            let number = number_of(client);
-            let client = Arc::clone(client);
-            tokio::spawn(async move {
-                if let Err(error) = client.presence().set_unavailable().await {
-                    tracing::debug!("couldn't mark the account unavailable: {error}");
-                }
-            });
-            Notice::Connected(number)
-        }
+        Event::Connected(_) => Notice::Connected(number_of(client)),
         Event::Disconnected(_) => Notice::Disconnected,
         Event::LoggedOut(_) => Notice::LoggedOut,
         Event::StreamReplaced(_) => Notice::Replaced,

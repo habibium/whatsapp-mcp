@@ -20,7 +20,7 @@ use whatsapp_core::{
 };
 use whatsapp_rust::{
     Client, HistorySyncAdmission, HistorySyncCaptureHook, HistorySyncDecision, HistorySyncMetadata,
-    WAPatchName, async_trait,
+    Reachability, WAPatchName, async_trait,
     prelude::{BotBuilder, Event, EventHandler, EventInterest, EventKind, Jid},
     wacore::stanza::groups::GroupNotificationAction,
 };
@@ -34,6 +34,7 @@ pub const DEVICE_NAME: &str = "whatsapp-mcp";
 const RETRY: Duration = Duration::from_secs(30);
 const SWEEP: Duration = Duration::from_secs(60);
 const CONTACTS_SYNCED: &str = "contacts_synced";
+const READY_TRIES: u32 = 5;
 
 /// The capture tasks for one process.
 #[derive(Clone)]
@@ -48,6 +49,8 @@ struct Inner {
     stop: watch::Sender<bool>,
     own: Arc<RwLock<String>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Presence, the group list and the contact replay. Each one holds a client.
+    live: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Inbox {
@@ -66,6 +69,7 @@ impl Inbox {
             stop,
             own: Arc::clone(&own),
             tasks: Mutex::new(Vec::new()),
+            live: Mutex::new(Vec::new()),
         });
         let inbox = Self { inner };
         let tasks = vec![
@@ -150,54 +154,24 @@ impl Inbox {
             .send(Change::Removed { chat, message_id });
     }
 
+    /// Marks the account unavailable. The task is dropped when the client stops.
+    pub fn mark_unavailable(&self, client: Arc<Client>) {
+        self.track(tokio::spawn(async move {
+            if let Err(error) = client.presence().set_unavailable().await {
+                tracing::debug!("couldn't mark the account unavailable: {error}");
+            }
+        }));
+    }
+
     /// Group names, and one replay of the address book if this device has never finished one.
+    ///
+    /// Both wait until the socket can send, then retry with backoff. The task is aborted on
+    /// shutdown so it cannot keep the client, and the store, alive.
     pub fn on_connected(&self, client: Arc<Client>) {
         let inbox = self.clone();
-        tokio::spawn(async move {
-            match client.groups().list_participating().await {
-                Ok(groups) => {
-                    for group in groups {
-                        let Some(name) = group.subject.filter(|name| !name.trim().is_empty())
-                        else {
-                            continue;
-                        };
-                        let _ = inbox.inner.changes.send(Change::GroupName {
-                            jid: group.id.to_non_ad().to_string(),
-                            name,
-                        });
-                    }
-                }
-                Err(error) => tracing::warn!("couldn't list groups: {error}"),
-            }
-            if inbox
-                .inner
-                .store
-                .meta(CONTACTS_SYNCED.to_owned())
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                return;
-            }
-            match client
-                .resync_app_state_collection(WAPatchName::CriticalUnblockLow)
-                .await
-            {
-                Ok(report) if report.synced.contains(&WAPatchName::CriticalUnblockLow) => {
-                    if let Err(error) = inbox
-                        .inner
-                        .store
-                        .set_meta(CONTACTS_SYNCED.to_owned(), "1".to_owned())
-                        .await
-                    {
-                        tracing::warn!("couldn't record the contact sync: {error}");
-                    }
-                }
-                Ok(_) => tracing::warn!("the contact sync didn't finish"),
-                Err(error) => tracing::warn!("couldn't sync contacts: {error}"),
-            }
-        });
+        self.track(tokio::spawn(async move {
+            catch_up(inbox, client).await;
+        }));
     }
 
     /// What is kept, including whether a history import is still running.
@@ -205,8 +179,20 @@ impl Inbox {
         self.inner.store.kept().await
     }
 
-    /// Stops the tasks and waits for them to finish what they have already taken.
-    pub async fn shutdown(&self) {
+    /// Drops every task that holds a client. The store cannot release while one of them is alive.
+    pub async fn abort_live(&self) {
+        let tasks =
+            std::mem::take(&mut *self.live().lock().unwrap_or_else(PoisonError::into_inner));
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    /// Stops the writer, the importer and the sweep, and waits until they have let go of the database.
+    pub async fn stop_workers(&self) {
         let _ = self.inner.stop.send(true);
         let tasks =
             std::mem::take(&mut *self.tasks().lock().unwrap_or_else(PoisonError::into_inner));
@@ -215,8 +201,156 @@ impl Inbox {
         }
     }
 
+    /// Stops the client-holding tasks and the database tasks. A second call does nothing.
+    pub async fn shutdown(&self) {
+        self.abort_live().await;
+        self.stop_workers().await;
+    }
+
     fn tasks(&self) -> &Mutex<Vec<JoinHandle<()>>> {
         &self.inner.tasks
+    }
+
+    fn live(&self) -> &Mutex<Vec<JoinHandle<()>>> {
+        &self.inner.live
+    }
+
+    fn track(&self, task: JoinHandle<()>) {
+        self.live()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(task);
+    }
+}
+
+/// Lists groups and replays the address book once the client can actually send.
+async fn catch_up(inbox: Inbox, client: Arc<Client>) {
+    if !until_ready(&inbox, &client).await {
+        return;
+    }
+    list_groups(&inbox, &client).await;
+    sync_contacts(&inbox, &client).await;
+}
+
+async fn until_ready(inbox: &Inbox, client: &Client) -> bool {
+    for _ in 0..READY_TRIES {
+        if stopping(inbox) {
+            return false;
+        }
+        match client.wait_until_reachable().await {
+            Reachability::Reachable => return true,
+            Reachability::Paused | Reachability::Unsupervised | Reachability::Reconnecting => {
+                if !linger(inbox, Duration::from_secs(1)).await {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+async fn list_groups(inbox: &Inbox, client: &Client) {
+    let mut delay = Duration::from_secs(1);
+    for attempt in 0..READY_TRIES {
+        if stopping(inbox) {
+            return;
+        }
+        match client.groups().list_participating().await {
+            Ok(groups) => {
+                for group in groups {
+                    let Some(name) = group.subject.filter(|name| !name.trim().is_empty()) else {
+                        continue;
+                    };
+                    let _ = inbox.inner.changes.send(Change::GroupName {
+                        jid: group.id.to_non_ad().to_string(),
+                        name,
+                    });
+                }
+                return;
+            }
+            Err(error) if attempt + 1 == READY_TRIES => {
+                tracing::warn!("couldn't list groups: {error}");
+                return;
+            }
+            Err(error) => tracing::debug!("couldn't list groups, retrying: {error}"),
+        }
+        if !linger(inbox, delay).await {
+            return;
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// One address-book replay, recorded only when that collection actually synced.
+///
+/// Later connections keep asking for decode keys the phone withheld and apply the sync when they arrive.
+async fn sync_contacts(inbox: &Inbox, client: &Client) {
+    if inbox
+        .inner
+        .store
+        .meta(CONTACTS_SYNCED.to_owned())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+    let mut delay = Duration::from_secs(1);
+    for attempt in 0..READY_TRIES {
+        if stopping(inbox) {
+            return;
+        }
+        match client
+            .resync_app_state_collection(WAPatchName::CriticalUnblockLow)
+            .await
+        {
+            Ok(report) if report.synced.contains(&WAPatchName::CriticalUnblockLow) => {
+                if let Err(error) = inbox
+                    .inner
+                    .store
+                    .set_meta(CONTACTS_SYNCED.to_owned(), "1".to_owned())
+                    .await
+                {
+                    tracing::warn!("couldn't record the contact sync: {error}");
+                }
+                return;
+            }
+            Ok(_) if attempt + 1 == READY_TRIES => {
+                tracing::warn!("the contact sync didn't finish");
+                return;
+            }
+            Ok(_) => tracing::debug!("the contact sync didn't finish, retrying"),
+            Err(error) if attempt + 1 == READY_TRIES => {
+                tracing::warn!("couldn't sync contacts: {error}");
+                return;
+            }
+            Err(error) => tracing::debug!("couldn't sync contacts, retrying: {error}"),
+        }
+        if !linger(inbox, delay).await {
+            return;
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+fn stopping(inbox: &Inbox) -> bool {
+    *inbox.inner.stop.borrow()
+}
+
+/// `false` when shutdown won the race with the delay.
+async fn linger(inbox: &Inbox, delay: Duration) -> bool {
+    let mut stop = inbox.inner.stop.subscribe();
+    if *stop.borrow() {
+        return false;
+    }
+    tokio::select! {
+        result = stop.wait_for(|stop| *stop) => {
+            let _ = result;
+            false
+        }
+        () = sleep(delay) => true,
     }
 }
 

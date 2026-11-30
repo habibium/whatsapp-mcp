@@ -99,7 +99,9 @@ async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Un
         }
     };
     let online = timeout(CONNECT_LIMIT, wait_online(&mut running)).await;
-    let outcome = match online {
+    // Client-holding tasks and the writers have to let go before logout takes the store.
+    inbox.shutdown().await;
+    match online {
         Ok(Online::Gone) => {
             client::stop_bot(running.handle).await;
             Unlink::AlreadyGone
@@ -109,9 +111,7 @@ async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Un
             client::stop_bot(running.handle).await;
             Unlink::Unreachable
         }
-    };
-    inbox.shutdown().await;
-    outcome
+    }
 }
 
 enum Online {

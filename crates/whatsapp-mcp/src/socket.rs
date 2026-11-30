@@ -29,9 +29,10 @@ pub fn listen(
 ) -> anyhow::Result<JoinHandle<()>> {
     #[cfg(unix)]
     {
-        let listener = bind_unix(&paths.socket())?;
+        let path = paths.socket();
+        let listener = bind_unix(&path)?;
         Ok(tokio::spawn(async move {
-            accept_unix(listener, server, sessions, shutdown).await;
+            accept_unix(listener, path, server, sessions, shutdown).await;
         }))
     }
     #[cfg(windows)]
@@ -127,6 +128,7 @@ fn socket_path_ok(path: &Path) -> anyhow::Result<()> {
 #[cfg(unix)]
 async fn accept_unix(
     listener: tokio::net::UnixListener,
+    path: std::path::PathBuf,
     server: McpServer,
     sessions: std::sync::Arc<Sessions>,
     mut shutdown: watch::Receiver<bool>,
@@ -154,6 +156,12 @@ async fn accept_unix(
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // A clean exit removes the file. A crash leaves it, and the next start deletes that leftover.
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("couldn't remove the socket: {error}");
+    }
 }
 
 #[cfg(unix)]

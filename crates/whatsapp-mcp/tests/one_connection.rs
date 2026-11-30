@@ -221,10 +221,39 @@ fn one_connection_relays_until_the_second_closes() {
     second.close_stdin();
     wait_until_dead(&mut first);
     wait_until_dead(&mut second);
+    #[cfg(unix)]
+    assert!(
+        !home.0.join("instance.sock").exists(),
+        "a clean exit left the socket file behind"
+    );
+}
+
+#[test]
+fn a_holder_exits_when_its_stdin_closes() {
+    let home = Home::new("exit");
+    let mut holder = App::spawn(&home);
+    handshake(&mut holder);
+    let started = Instant::now();
+    holder.close_stdin();
+    wait_until_dead_within(&mut holder, Duration::from_secs(2));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "exited after {:?}",
+        started.elapsed()
+    );
+    #[cfg(unix)]
+    assert!(
+        !home.0.join("instance.sock").exists(),
+        "a clean exit left the socket file behind"
+    );
 }
 
 fn wait_until_dead(app: &mut App) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_until_dead_within(app, Duration::from_secs(10));
+}
+
+fn wait_until_dead_within(app: &mut App, limit: Duration) {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if !app.alive() {
             return;
