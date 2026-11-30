@@ -2,4 +2,4 @@
 check:
     cargo fmt --all --check
     cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
-    cargo test --workspace --all-features
+    cargo test --workspace

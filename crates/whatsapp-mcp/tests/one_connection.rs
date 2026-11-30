@@ -200,7 +200,8 @@ fn config_uses_the_home_override() {
 #[test]
 fn one_connection_relays_until_the_second_closes() {
     let home = Home::new("one");
-    // A crashed holder leaves this file behind. The next holder removes it and binds.
+    // A Unix socket file survives a crash. A Windows named pipe does not, so there is nothing to plant.
+    #[cfg(unix)]
     std::fs::write(home.0.join("instance.sock"), b"stale").unwrap();
     let mut first = App::spawn(&home);
     handshake(&mut first);
