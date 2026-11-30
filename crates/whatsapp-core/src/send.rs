@@ -1,16 +1,17 @@
 //! Sending a text, a file or a reaction, and waiting until WhatsApp acknowledges it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::{sync::oneshot, time::timeout};
 use whatsapp_rust::{
     MessageId, MessageRef, SendError, SendOptions, SendRequest, Server, UploadOptions,
     prelude::{Client, Jid, wa},
+    protobuf::MessageField,
     wacore::{
         proto_helpers::{MessageBuilderExt, build_quote_context_with_info, build_reaction_message},
         types::message::AddressingMode,
@@ -18,10 +19,13 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    media::{FileKind, MediaRef, OutgoingFile, file_message},
+    media::{FileKind, MediaRef, OutgoingFile, file_message, mark_voice_note},
     message::Kind,
     tags,
 };
+
+/// How long after a message WhatsApp still accepts an edit.
+pub const EDIT_WINDOW: TimeDelta = TimeDelta::minutes(15);
 
 /// How long a lookup of a number or a group's members may take.
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
@@ -153,36 +157,68 @@ pub struct ReactTarget {
     pub sender_jid: String,
 }
 
+/// How many acknowledgements to keep when they arrive before anyone is waiting.
+const SETTLED_MAX: usize = 128;
+
+#[derive(Default)]
+struct Book {
+    pending: HashMap<String, oneshot::Sender<Option<String>>>,
+    /// Acknowledgements that arrived before `expect`, keyed by message id.
+    settled: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
+}
+
 /// Sends waiting for WhatsApp's acknowledgement, by message id.
 ///
 /// `send` returning `Ok` proves nothing: the library resolves it even for a send WhatsApp goes on
-/// to reject.
+/// to reject. An acknowledgement can also arrive before its id is known, as with a poll, and is
+/// kept until something waits for it.
 #[derive(Clone, Default)]
-pub struct Acks(Arc<Mutex<HashMap<String, oneshot::Sender<Option<String>>>>>);
+pub struct Acks(Arc<Mutex<Book>>);
 
 impl Acks {
     /// Resolves with WhatsApp's error code, if it rejected the message.
+    ///
+    /// If that acknowledgement already arrived, the receiver is ready at once.
     #[must_use]
     pub fn expect(&self, id: &str) -> oneshot::Receiver<Option<String>> {
         let (settle, settled) = oneshot::channel();
-        self.lock().insert(id.to_owned(), settle);
+        let mut book = self.lock();
+        if let Some(error) = book.settled.remove(id) {
+            let _ = settle.send(error);
+            return settled;
+        }
+        book.pending.insert(id.to_owned(), settle);
         settled
     }
 
     /// Settles the send `id` names, with WhatsApp's error code when it rejected the message.
     pub fn settle(&self, id: &str, error: Option<String>) {
-        let waiting = self.lock().remove(id);
-        if let Some(waiting) = waiting {
+        let mut book = self.lock();
+        if let Some(waiting) = book.pending.remove(id) {
+            drop(book);
             let _ = waiting.send(error);
+            return;
         }
+        if book.settled.insert(id.to_owned(), error).is_none() {
+            book.order.push_back(id.to_owned());
+        }
+        while book.order.len() > SETTLED_MAX {
+            if let Some(old) = book.order.pop_front() {
+                book.settled.remove(&old);
+            }
+        }
+        drop(book);
     }
 
     /// Drops a send that is no longer being waited on.
     pub fn forget(&self, id: &str) {
-        self.lock().remove(id);
+        let mut book = self.lock();
+        book.pending.remove(id);
+        book.settled.remove(id);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<Option<String>>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -288,6 +324,33 @@ pub async fn send_and_confirm(
     body: String,
     extras: Extras,
 ) -> Result<Sent, SendFailure> {
+    dispatch(client, acks, to, body, extras, false).await
+}
+
+/// Sends `extras`' audio as a voice note and waits until WhatsApp acknowledges it.
+///
+/// A voice note is the same upload with the push-to-talk flag set. That flag is not a field of
+/// [`Extras`], so a caller that builds `Extras` by name is unchanged.
+///
+/// # Errors
+/// Why it didn't go out, or may not have. [`SendFailure::Failed`] when `extras` has no file.
+pub async fn send_voice_and_confirm(
+    client: Arc<Client>,
+    acks: Acks,
+    to: Recipient,
+    extras: Extras,
+) -> Result<Sent, SendFailure> {
+    dispatch(client, acks, to, String::new(), extras, true).await
+}
+
+async fn dispatch(
+    client: Arc<Client>,
+    acks: Acks,
+    to: Recipient,
+    body: String,
+    extras: Extras,
+    voice: bool,
+) -> Result<Sent, SendFailure> {
     let jid = match to {
         Recipient::Number(number) => registered(&client, number, false).await?,
         Recipient::ExactNumber(number) => registered(&client, number, true).await?,
@@ -322,13 +385,17 @@ pub async fn send_and_confirm(
         .as_ref()
         .filter(|(file, _)| file.kind == FileKind::Document)
         .and_then(|(file, _)| file.file_name.clone());
-    let message = match uploaded {
+    let mut message = match uploaded {
         Some((file, upload)) => {
             let context = reply_context(&jid, extras.quote, mentions.clone());
             file_message(&file, upload, Some(text.clone()), context)
         }
+        None if voice => return Err(SendFailure::Failed),
         None => text_message(&jid, text.clone(), extras.quote, mentions.clone()),
     };
+    if voice {
+        mark_voice_note(&mut message);
+    }
     let media = MediaRef::of(&message).map(Box::new);
     let id = confirmed(&client, &acks, &jid, message).await?;
     Ok(Sent {
@@ -370,6 +437,127 @@ pub async fn confirmed(
         Ok(Err(failure)) => Err(failure),
         Ok(Ok(Err(_))) | Err(_) => Err(SendFailure::Unconfirmed),
     }
+}
+
+/// Waits for an acknowledgement that may already have arrived, as a poll's does.
+///
+/// # Errors
+/// WhatsApp rejected it, or no acknowledgement arrived.
+pub async fn acknowledged(acks: &Acks, id: &str) -> Result<(), SendFailure> {
+    let waiting = acks.expect(id);
+    let outcome = timeout(SEND_LIMIT, waiting).await;
+    acks.forget(id);
+    match outcome {
+        Ok(Ok(None)) => Ok(()),
+        Ok(Ok(Some(code))) => Err(SendFailure::Rejected(code)),
+        Ok(Err(_)) | Err(_) => Err(SendFailure::Unconfirmed),
+    }
+}
+
+/// Whether `sent_at` is still inside WhatsApp's edit window at `now`.
+#[must_use]
+pub fn within_edit_window(sent_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now.signed_duration_since(sent_at) <= EDIT_WINDOW
+}
+
+/// A location pin.
+#[must_use]
+pub fn location_message(
+    latitude: f64,
+    longitude: f64,
+    name: Option<String>,
+    address: Option<String>,
+) -> wa::Message {
+    let mut location = wa::message::LocationMessage::default();
+    location.degrees_latitude = Some(latitude);
+    location.degrees_longitude = Some(longitude);
+    location.name = name.filter(|name| !name.is_empty());
+    location.address = address.filter(|address| !address.is_empty());
+    let mut message = wa::Message::default();
+    message.location_message = MessageField::some(location);
+    message
+}
+
+/// A contact card for `name` at `phone`.
+#[must_use]
+pub fn contact_message(name: &str, phone: &str) -> wa::Message {
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    let shown = vcard_text(name);
+    let vcard = format!(
+        "BEGIN:VCARD\nVERSION:3.0\nFN:{shown}\nTEL;type=CELL;type=VOICE;waid={digits}:{phone}\nEND:VCARD\n"
+    );
+    let mut contact = wa::message::ContactMessage::default();
+    contact.display_name = Some(name.to_owned());
+    contact.vcard = Some(vcard);
+    let mut message = wa::Message::default();
+    message.contact_message = MessageField::some(contact);
+    message
+}
+
+/// An edit of the user's own message `message_id`.
+///
+/// `participant` is the user's jid in a group, in the form that group addresses them by.
+#[must_use]
+pub fn edit_message(
+    chat: &Jid,
+    message_id: &str,
+    participant: Option<String>,
+    body: String,
+    mentions: Vec<String>,
+) -> wa::Message {
+    use wa::message::protocol_message::Type;
+    protocol_message(
+        chat,
+        message_id,
+        participant,
+        Type::MESSAGE_EDIT,
+        Some(text_message(chat, body, None, mentions)),
+    )
+}
+
+/// A deletion, for everyone, of the user's own message `message_id`.
+#[must_use]
+pub fn revoke_message(chat: &Jid, message_id: &str) -> wa::Message {
+    use wa::message::protocol_message::Type;
+    protocol_message(chat, message_id, None, Type::REVOKE, None)
+}
+
+fn protocol_message(
+    chat: &Jid,
+    message_id: &str,
+    participant: Option<String>,
+    kind: wa::message::protocol_message::Type,
+    edited: Option<wa::Message>,
+) -> wa::Message {
+    let mut key = wa::MessageKey::default();
+    key.remote_jid = Some(chat.to_string());
+    key.from_me = Some(true);
+    key.id = Some(message_id.to_owned());
+    key.participant = participant;
+    let mut protocol = wa::message::ProtocolMessage::default();
+    protocol.r#type = Some(kind);
+    protocol.key = MessageField::some(key);
+    if let Some(edited) = edited {
+        protocol.edited_message = MessageField::some(edited);
+    }
+    let mut message = wa::Message::default();
+    message.protocol_message = MessageField::some(protocol);
+    message
+}
+
+fn vcard_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' | ';' | ',' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Reacts to `target` in the chat `to` names, giving that chat.
@@ -557,5 +745,94 @@ mod tests {
         assert!(same_number(asked, &lid, Some(&Jid::pn(asked))).is_ok());
         assert!(same_number(asked, &lid, Some(&Jid::pn("551112345678"))).is_err());
         assert!(same_number(asked, &lid, None).is_ok());
+    }
+
+    #[test]
+    fn an_ack_that_arrives_before_its_id_is_known_is_kept() {
+        let acks = Acks::default();
+        acks.settle("m1", Some("463".to_owned()));
+        let mut waiting = acks.expect("m1");
+        assert_eq!(waiting.try_recv().unwrap().as_deref(), Some("463"));
+    }
+
+    #[test]
+    fn an_ack_settles_the_send_that_is_waiting() {
+        let acks = Acks::default();
+        let mut waiting = acks.expect("m1");
+        acks.settle("m1", None);
+        assert_eq!(waiting.try_recv().unwrap(), None);
+    }
+
+    #[test]
+    fn a_location_carries_its_degrees() {
+        let message = location_message(
+            23.8,
+            90.4,
+            Some("Home".to_owned()),
+            Some("Dhaka".to_owned()),
+        );
+        let location = message.location_message.as_option().unwrap();
+        assert_eq!(location.degrees_latitude, Some(23.8));
+        assert_eq!(location.degrees_longitude, Some(90.4));
+        assert_eq!(location.name.as_deref(), Some("Home"));
+        assert_eq!(location.address.as_deref(), Some("Dhaka"));
+    }
+
+    #[test]
+    fn a_contact_card_names_the_person_and_their_number() {
+        let message = contact_message("Ada", "+8801700000001");
+        let contact = message.contact_message.as_option().unwrap();
+        assert_eq!(contact.display_name.as_deref(), Some("Ada"));
+        let vcard = contact.vcard.as_deref().unwrap();
+        assert!(vcard.contains("FN:Ada"));
+        assert!(vcard.contains("waid=8801700000001"));
+    }
+
+    #[test]
+    fn a_revoke_is_the_user_deleting_their_own_message() {
+        use wa::message::protocol_message::Type;
+        let chat = Jid::pn(ADA);
+        let message = revoke_message(&chat, "A1");
+        let protocol = message.protocol_message.as_option().unwrap();
+        assert_eq!(protocol.r#type, Some(Type::REVOKE));
+        let key = protocol.key.as_option().unwrap();
+        assert_eq!(key.from_me, Some(true));
+        assert_eq!(key.id.as_deref(), Some("A1"));
+        assert_eq!(key.participant, None);
+    }
+
+    #[test]
+    fn an_edit_carries_the_new_text() {
+        use wa::message::protocol_message::Type;
+        let chat = Jid::pn(ADA);
+        let message = edit_message(&chat, "A1", None, "See you at 6".to_owned(), Vec::new());
+        let protocol = message.protocol_message.as_option().unwrap();
+        assert_eq!(protocol.r#type, Some(Type::MESSAGE_EDIT));
+        let edited = protocol.edited_message.as_option().unwrap();
+        assert_eq!(edited.conversation.as_deref(), Some("See you at 6"));
+    }
+
+    #[test]
+    fn an_edit_is_refused_after_the_window() {
+        let sent_at = Utc::now();
+        assert!(within_edit_window(
+            sent_at,
+            sent_at + TimeDelta::minutes(14)
+        ));
+        assert!(!within_edit_window(
+            sent_at,
+            sent_at + TimeDelta::minutes(16)
+        ));
+    }
+
+    #[test]
+    fn a_voice_note_is_audio_with_the_push_to_talk_flag() {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        let mut message = wa::Message::default();
+        message.audio_message = MessageField::some(audio);
+        assert_eq!(message.audio_message.as_option().unwrap().ptt, None);
+        crate::media::mark_voice_note(&mut message);
+        assert_eq!(message.audio_message.as_option().unwrap().ptt, Some(true));
     }
 }

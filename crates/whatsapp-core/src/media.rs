@@ -277,6 +277,13 @@ pub fn file_message(
     message
 }
 
+/// Marks an audio message as a voice note. Other messages are left alone.
+pub fn mark_voice_note(message: &mut wa::Message) {
+    if let Some(audio) = message.audio_message.as_option_mut() {
+        audio.ptt = Some(true);
+    }
+}
+
 /// A received picture or file to fetch, and the message it came in, which asking the phone for it
 /// again names.
 pub struct Download {
