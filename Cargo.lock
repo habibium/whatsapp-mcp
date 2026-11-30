@@ -2933,10 +2933,13 @@ name = "whatsapp-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
+ "chrono",
  "clap",
  "diesel",
  "diesel_migrations",
  "dirs",
+ "flate2",
  "fs4",
  "libsqlite3-sys",
  "qrcode",

@@ -11,6 +11,7 @@ use whatsapp_rust::prelude::{DeregistrationOutcome, DeregistrationSkipReason};
 use whatsapp_rust_sqlite_storage::SqliteDatabase;
 
 use crate::{
+    capture::Inbox,
     client::{self, Notice, Running},
     config::Config,
     lockfile,
@@ -80,15 +81,17 @@ fn confirmed(yes: bool) -> anyhow::Result<bool> {
 }
 
 async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Unlink {
-    let mut running = match client::spawn_bot(database, history, None).await {
+    let inbox = Inbox::start(database, history, None);
+    let mut running = match client::spawn_bot(database, history, None, &inbox).await {
         Ok(running) => running,
         Err(error) => {
             tracing::warn!("couldn't start a client to unlink: {error:#}");
+            inbox.shutdown().await;
             return Unlink::Unreachable;
         }
     };
     let online = timeout(CONNECT_LIMIT, wait_online(&mut running)).await;
-    match online {
+    let outcome = match online {
         Ok(Online::Gone) => {
             client::stop_bot(running.handle).await;
             Unlink::AlreadyGone
@@ -98,7 +101,9 @@ async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Un
             client::stop_bot(running.handle).await;
             Unlink::Unreachable
         }
-    }
+    };
+    inbox.shutdown().await;
+    outcome
 }
 
 enum Online {

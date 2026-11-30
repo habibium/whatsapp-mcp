@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use tokio::sync::watch;
+use whatsapp_rust::prelude::Client;
 
 use crate::{
+    capture::Inbox,
     client::{self, Handle, LinkState},
     config::Config,
     lockfile::{self, InstanceLock},
@@ -13,6 +15,7 @@ use crate::{
     service,
     sessions::Sessions,
     socket,
+    store::Store,
 };
 
 enum Mode {
@@ -43,18 +46,29 @@ pub async fn serve(paths: Paths, config: Config) -> anyhow::Result<i32> {
     hold(paths, config, lock, Mode::Serve).await
 }
 
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "the server stays alive for the stdio session and the local socket"
+)]
 async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> anyhow::Result<i32> {
     // The lock stays held until the client has stopped and this function returns.
     let _lock = lock;
     tracing::info!("holding the WhatsApp connection");
     let database = crate::db::open(&paths).await?;
+    let registration = crate::db::registration(&database).await?;
+    let history = config.history_days.request();
+    let inbox = Inbox::start(&database, history, registration.number.as_deref());
+    let store = Store::new(&database);
     let (status_tx, status_rx) = watch::channel(LinkState::NotLinked);
+    let (client_tx, client_rx) = watch::channel(None::<Arc<Client>>);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let session = client::Session::start(
         database,
         paths.clone(),
-        config.history_days.request(),
+        history,
         status_tx,
+        inbox,
+        client_tx,
     )
     .await?;
     let sessions = Sessions::new();
@@ -62,6 +76,8 @@ async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> a
         Handle::new(status_rx),
         Arc::new(config),
         paths.root().to_path_buf(),
+        store,
+        client_rx,
     );
     let listener = socket::listen(&paths, server.clone(), Arc::clone(&sessions), shutdown_rx)?;
     match mode {

@@ -4,9 +4,10 @@ use crate::{
     client::UNLINKED_MESSAGE,
     config::{self, Config},
     db::{self, Registration},
-    history, lockfile,
+    lockfile,
     paths::Paths,
     state::{self, Snapshot},
+    store::{Kept, Store},
 };
 
 /// Prints the link, the data directory, and the settings in force.
@@ -14,14 +15,19 @@ pub async fn run(paths: &Paths, config: &Config) -> anyhow::Result<i32> {
     let held = lockfile::try_acquire(&paths.lock())?;
     let holder_running = held.is_none();
     drop(held);
-    let registration = if paths.database().exists() {
+    let (registration, kept) = if paths.database().exists() {
         let database = db::open(paths).await?;
-        db::registration(&database).await?
+        let registration = db::registration(&database).await?;
+        let kept = Store::new(&database).kept().await?;
+        (registration, Some(kept))
     } else {
-        Registration {
-            linked: false,
-            number: None,
-        }
+        (
+            Registration {
+                linked: false,
+                number: None,
+            },
+            None,
+        )
     };
     // A free lock means the writer of connection.json has exited, so that file is stale.
     let snapshot = if holder_running {
@@ -43,10 +49,26 @@ pub async fn run(paths: &Paths, config: &Config) -> anyhow::Result<i32> {
     println!("Linked: {}", yes_no(registration.linked));
     println!("Connected: {}", yes_no(connected));
     println!("Number: {}", number.as_deref().unwrap_or("none"));
-    println!("History kept: {}", history::KEPT);
+    print_kept(kept.as_ref());
     config::print_settings(config);
     println!("{message}");
     Ok(0)
+}
+
+fn print_kept(kept: Option<&Kept>) {
+    let messages = kept.map_or(0, |kept| kept.messages);
+    let chats = kept.map_or(0, |kept| kept.chats);
+    let contacts = kept.map_or(0, |kept| kept.contacts);
+    let oldest = kept.and_then(|kept| kept.oldest).map_or_else(
+        || "none".to_owned(),
+        |time| time.format("%Y-%m-%d").to_string(),
+    );
+    let running = kept.is_some_and(Kept::import_running);
+    println!("Messages: {messages}");
+    println!("Chats: {chats}");
+    println!("Contacts: {contacts}");
+    println!("Oldest message: {oldest}");
+    println!("Import running: {}", yes_no(running));
 }
 
 fn message(

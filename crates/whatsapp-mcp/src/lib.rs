@@ -2,11 +2,11 @@
 //!
 //! One process holds the WhatsApp connection. Later processes relay their stdio to it.
 
+mod capture;
 mod cli;
 mod client;
 mod config;
 mod db;
-mod history;
 mod instance;
 mod lockfile;
 mod logging;
@@ -20,6 +20,8 @@ mod sessions;
 mod socket;
 mod state;
 mod status;
+mod store;
+mod tools;
 
 use anyhow::Context as _;
 use clap::Parser as _;

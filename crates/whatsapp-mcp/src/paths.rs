@@ -88,6 +88,12 @@ impl Paths {
     pub fn connection(&self) -> PathBuf {
         self.root.join("connection.json")
     }
+
+    /// Files opened from messages.
+    #[must_use]
+    pub fn media(&self) -> PathBuf {
+        self.root.join("media")
+    }
 }
 
 /// Restricts `path` to the owner on Unix. No-op on Windows.

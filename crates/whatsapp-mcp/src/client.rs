@@ -20,8 +20,8 @@ use whatsapp_rust::{
 use whatsapp_rust_sqlite_storage::SqliteDatabase;
 
 use crate::{
+    capture::{self, Inbox},
     db::{self, DEVICE_ID},
-    history,
     paths::Paths,
     state::{self, Snapshot},
 };
@@ -184,21 +184,31 @@ pub async fn spawn_bot(
     database: &SqliteDatabase,
     history: HistoryRequest,
     phone: Option<String>,
+    inbox: &Inbox,
 ) -> anyhow::Result<Running> {
     let (sender, events) = mpsc::unbounded_channel();
+    let inbox = inbox.clone();
+    let watching = inbox.clone();
     let mut builder = Bot::builder()
         .with_backend(database.store(DEVICE_ID))
-        .with_device_props(device::device_props(history::DEVICE_NAME, history))
+        .with_device_props(device::device_props(capture::DEVICE_NAME, history))
         .with_presence_policy(PresencePolicy::Manual)
         .on_event_for(&WATCHED, move |event, client| {
             let sender = sender.clone();
+            let inbox = watching.clone();
             async move {
                 if let Some(notice) = notice_of(&event, &client) {
+                    if matches!(notice, Notice::Connected(_)) {
+                        if let Some(number) = number_of(&client) {
+                            inbox.set_number(&number);
+                        }
+                        inbox.on_connected(Arc::clone(&client));
+                    }
                     let _ = sender.send(notice);
                 }
             }
         });
-    builder = history::install(builder);
+    builder = inbox.install(builder);
     if let Some(phone) = phone {
         builder = builder.with_pair_code(PairCodeOptions {
             phone_number: phone,
@@ -233,6 +243,7 @@ pub async fn stop_bot(handle: BotHandle) {
 pub struct Session {
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    inbox: Inbox,
 }
 
 impl Session {
@@ -242,6 +253,8 @@ impl Session {
         paths: Paths,
         history: HistoryRequest,
         status: watch::Sender<LinkState>,
+        inbox: Inbox,
+        clients: watch::Sender<Option<Arc<Client>>>,
     ) -> anyhow::Result<Self> {
         let registration = db::registration(&database).await?;
         let initial = if registration.linked {
@@ -253,19 +266,35 @@ impl Session {
         };
         publish(&status, &paths, initial);
         let (stop, stop_rx) = watch::channel(false);
+        let running = inbox.clone();
         let task = tokio::spawn(async move {
-            run(database, paths, history, status, stop_rx, registration).await;
+            run(
+                database,
+                paths,
+                history,
+                status,
+                stop_rx,
+                registration,
+                running,
+                clients,
+            )
+            .await;
         });
-        Ok(Self { stop, task })
+        Ok(Self { stop, task, inbox })
     }
 
-    /// Stops the client and waits for the task to finish.
+    /// Stops the client, then the capture tasks, and waits for both.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
+        self.inbox.shutdown().await;
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the session thread carries the client, the capture and the stop signal"
+)]
 async fn run(
     database: SqliteDatabase,
     paths: Paths,
@@ -273,6 +302,8 @@ async fn run(
     status: watch::Sender<LinkState>,
     mut stop: watch::Receiver<bool>,
     registration: db::Registration,
+    inbox: Inbox,
+    clients: watch::Sender<Option<Arc<Client>>>,
 ) {
     if !registration.linked {
         let _ = stop.wait_for(|stop| *stop).await;
@@ -291,7 +322,18 @@ async fn run(
                 number: number.clone(),
             },
         );
-        match drive_once(&database, history, &status, &paths, &mut stop, &mut number).await {
+        match drive_once(
+            &database,
+            history,
+            &status,
+            &paths,
+            &mut stop,
+            &mut number,
+            &inbox,
+            &clients,
+        )
+        .await
+        {
             Drive::Shutdown => return,
             Drive::LoggedOut => {
                 publish(&status, &paths, LinkState::LoggedOut);
@@ -338,6 +380,10 @@ enum Drive {
     clippy::significant_drop_tightening,
     reason = "stop_bot shuts the client down; dropping it here would abort that first"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the session thread carries the client, the capture and the stop signal"
+)]
 async fn drive_once(
     database: &SqliteDatabase,
     history: HistoryRequest,
@@ -345,11 +391,13 @@ async fn drive_once(
     paths: &Paths,
     stop: &mut watch::Receiver<bool>,
     number: &mut Option<String>,
+    inbox: &Inbox,
+    clients: &watch::Sender<Option<Arc<Client>>>,
 ) -> Drive {
     if *stop.borrow() {
         return Drive::Shutdown;
     }
-    let mut running = match spawn_bot(database, history, None).await {
+    let mut running = match spawn_bot(database, history, None, inbox).await {
         Ok(running) => running,
         Err(error) => {
             return Drive::Ended {
@@ -359,6 +407,7 @@ async fn drive_once(
         }
     };
     let mut connected = false;
+    let _ = clients.send(Some(running.handle.client()));
     let outcome = loop {
         if *stop.borrow() {
             break Drive::Shutdown;
@@ -390,6 +439,7 @@ async fn drive_once(
     };
     let Running { handle, events } = running;
     drop(events);
+    let _ = clients.send(None);
     stop_bot(handle).await;
     outcome
 }
