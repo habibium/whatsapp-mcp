@@ -56,13 +56,17 @@ fn execute() -> anyhow::Result<i32> {
     let cli = cli::Cli::parse();
     let mut paths = paths::Paths::from_env()?;
     let mut config = config::Config::load(&paths.config())?;
+    if let Some(mode) = cli.send {
+        config.send = mode.mode();
+    }
+    // The older flag still means allow, including when `--send` is also set.
     if cli.allow_send {
         config.send = config::SendMode::Allow;
     }
     if cli.allow_destructive {
         config.destructive = true;
     }
-    let overridden = cli.allow_send || cli.allow_destructive;
+    let overridden = cli.send.is_some() || cli.allow_send || cli.allow_destructive;
     paths.prepare()?;
     logging::init(&paths)?;
     if matches!(cli.command, Some(cli::Command::Config)) {

@@ -32,7 +32,7 @@ pub async fn stdio(paths: Paths, config: Config, overridden: bool) -> anyhow::Re
     } else {
         if overridden {
             eprintln!(
-                "whatsapp-mcp is already running, so --allow-send and --allow-destructive do not apply. The running process's settings do."
+                "whatsapp-mcp is already running, so --send, --allow-send and --allow-destructive do not apply. The running process's settings do."
             );
         }
         tracing::info!("relaying stdio to the running instance");

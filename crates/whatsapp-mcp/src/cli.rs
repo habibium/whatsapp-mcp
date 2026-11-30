@@ -7,6 +7,10 @@ use whatsapp_core::device::HistoryRequest;
 #[derive(Debug, Parser)]
 #[command(name = "whatsapp-mcp", version, about)]
 pub struct Cli {
+    /// `confirm`, `allow`, or `off`. Overrides `send` in the config.
+    /// `--allow-send` still forces `allow`.
+    #[arg(long, value_enum, global = true)]
+    pub send: Option<SendArg>,
     /// Send without asking. Overrides `send` in the config for this process.
     #[arg(long, global = true)]
     pub allow_send: bool,
@@ -42,6 +46,29 @@ pub enum Command {
     Serve,
     /// Print the config file's path and the settings in force.
     Config,
+}
+
+/// The value of `--send`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SendArg {
+    /// Ask before each send.
+    Confirm,
+    /// Send without asking.
+    Allow,
+    /// Refuse every send.
+    Off,
+}
+
+impl SendArg {
+    /// The config value this flag sets.
+    #[must_use]
+    pub(crate) const fn mode(self) -> crate::config::SendMode {
+        match self {
+            Self::Confirm => crate::config::SendMode::Confirm,
+            Self::Allow => crate::config::SendMode::Allow,
+            Self::Off => crate::config::SendMode::Off,
+        }
+    }
 }
 
 /// The `--history-days` argument: a number of days, or `all`.
@@ -88,7 +115,7 @@ impl std::str::FromStr for HistoryArg {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Command};
+    use super::{Cli, Command, SendArg};
 
     #[test]
     fn allow_flags_apply_to_the_bare_command_and_serve() {
@@ -108,5 +135,18 @@ mod tests {
         assert!(serve.allow_send);
         assert!(serve.allow_destructive);
         assert!(matches!(serve.command, Some(Command::Serve)));
+    }
+
+    #[test]
+    fn send_flag_accepts_the_three_modes() {
+        let off = Cli::try_parse_from(["whatsapp-mcp", "--send", "off"]).unwrap();
+        assert_eq!(off.send, Some(SendArg::Off));
+        assert!(!off.allow_send);
+
+        let allow = Cli::try_parse_from(["whatsapp-mcp", "serve", "--send", "allow"]).unwrap();
+        assert_eq!(allow.send, Some(SendArg::Allow));
+        assert!(matches!(allow.command, Some(Command::Serve)));
+
+        assert!(Cli::try_parse_from(["whatsapp-mcp", "--send", "maybe"]).is_err());
     }
 }
