@@ -261,6 +261,19 @@ fn field(field: impl Into<String>, reason: impl Into<String>) -> ConfigError {
     }
 }
 
+/// Meta key for the history window a link actually asked the phone for.
+pub const HISTORY_AT_LINK: &str = "history_requested";
+
+/// `all`, a day count, or `off`, as status prints it.
+#[must_use]
+pub fn history_label(history: HistoryRequest) -> String {
+    match history {
+        HistoryRequest::Off => "off".to_owned(),
+        HistoryRequest::Days(days) => days.to_string(),
+        HistoryRequest::All => "all".to_owned(),
+    }
+}
+
 /// The history a login asks for: the flag when it was passed, otherwise the config.
 #[must_use]
 pub fn history_request(flag: Option<crate::cli::HistoryArg>, config: &Config) -> HistoryRequest {
@@ -315,6 +328,8 @@ mod tests {
         assert_eq!(config.allow_send_to, Vec::<String>::new());
         assert!(!config.destructive);
         assert_eq!(config.history_days, HistoryDays::Days(365));
+        assert_eq!(history_label(HistoryRequest::All), "all");
+        assert_eq!(history_label(HistoryRequest::Days(30)), "30");
         assert_eq!(config.max_sends_per_minute, 30);
         assert_eq!(config.max_sends_per_day, 1000);
     }

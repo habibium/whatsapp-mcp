@@ -9,6 +9,7 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::time::timeout;
+use whatsapp_core::device::HistoryRequest;
 use whatsapp_rust::pair_code::PairCodeOptions;
 
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
     lockfile,
     paths::Paths,
     qr,
-    store::Kept,
+    store::{Kept, Store},
 };
 
 const PAIRING_LIMIT: Duration = Duration::from_mins(5);
@@ -96,6 +97,9 @@ pub async fn run(
         Ok(Ok(Waited::Linked(number))) => {
             println!("Linked as {number}.");
             inbox.set_number(&number);
+            if !registration.linked {
+                remember_history(&database, history).await;
+            }
             Step::Import(import_wait(&inbox, &mut running, &mut ctrl_c).await)
         }
         Ok(Ok(Waited::Cancelled)) => Step::Cancelled,
@@ -135,6 +139,21 @@ enum Step {
     Cancelled,
     Fail(Fail),
     TimedOut,
+}
+
+async fn remember_history(
+    database: &whatsapp_rust_sqlite_storage::SqliteDatabase,
+    history: HistoryRequest,
+) {
+    if let Err(error) = Store::new(database)
+        .set_meta(
+            config::HISTORY_AT_LINK.to_owned(),
+            config::history_label(history),
+        )
+        .await
+    {
+        tracing::warn!("couldn't record the history window: {error}");
+    }
 }
 
 #[allow(

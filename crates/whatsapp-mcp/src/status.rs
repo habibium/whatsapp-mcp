@@ -15,17 +15,20 @@ pub async fn run(paths: &Paths, config: &Config) -> anyhow::Result<i32> {
     let held = lockfile::try_acquire(&paths.lock())?;
     let holder_running = held.is_none();
     drop(held);
-    let (registration, kept) = if paths.database().exists() {
+    let (registration, kept, history_at_link) = if paths.database().exists() {
         let database = db::open(paths).await?;
         let registration = db::registration(&database).await?;
-        let kept = Store::new(&database).kept().await?;
-        (registration, Some(kept))
+        let store = Store::new(&database);
+        let kept = store.kept().await?;
+        let history_at_link = store.meta(config::HISTORY_AT_LINK.to_owned()).await?;
+        (registration, Some(kept), history_at_link)
     } else {
         (
             Registration {
                 linked: false,
                 number: None,
             },
+            None,
             None,
         )
     };
@@ -51,6 +54,9 @@ pub async fn run(paths: &Paths, config: &Config) -> anyhow::Result<i32> {
     println!("Number: {}", number.as_deref().unwrap_or("none"));
     print_kept(kept.as_ref());
     config::print_settings(config);
+    if let Some(window) = history_at_link {
+        println!("History requested at link: {window}");
+    }
     println!("{message}");
     Ok(0)
 }
