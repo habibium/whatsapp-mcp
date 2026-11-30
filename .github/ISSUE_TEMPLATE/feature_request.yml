@@ -1,0 +1,17 @@
+name: Feature request
+description: Something whatsapp-mcp should do.
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What you want
+      description: The change, as you would use it.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What you can't do today, and what this would change.
+    validations:
+      required: true

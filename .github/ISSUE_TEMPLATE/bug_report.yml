@@ -1,0 +1,46 @@
+name: Bug report
+description: Something whatsapp-mcp did that you didn't expect.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove your phone number from anything you paste. In `whatsapp-mcp status`, that is the `Number:` line.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `whatsapp-mcp --version`.
+      placeholder: whatsapp-mcp 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Linux, macOS or Windows, and the version if you know it.
+      placeholder: Arch Linux, or macOS 15, or Windows 11
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: AI app
+      description: The app you added whatsapp-mcp to.
+      placeholder: Claude Code, Claude Desktop, Cursor, Codex
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Status
+      description: The output of `whatsapp-mcp status`, with your phone number removed.
+      render: text
+    validations:
+      required: true
