@@ -1,0 +1,65 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/v2.1.2/schemas/mcpb-manifest-v0.3.schema.json",
+  "manifest_version": "0.3",
+  "name": "whatsapp-mcp",
+  "display_name": "WhatsApp",
+  "version": "0.1.0",
+  "description": "Link your own WhatsApp and serve it to AI apps on this computer",
+  "long_description": "Links WhatsApp as a device on this computer and serves it over MCP. Two apps share one connection. Sending asks you to confirm unless you change it here.",
+  "author": {
+    "name": "habibium",
+    "url": "https://github.com/habibium"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/habibium/whatsapp-mcp"
+  },
+  "homepage": "https://github.com/habibium/whatsapp-mcp",
+  "support": "https://github.com/habibium/whatsapp-mcp/issues",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/whatsapp-mcp-linux",
+    "mcp_config": {
+      "command": "${__dirname}/server/whatsapp-mcp-linux",
+      "args": [
+        "--send",
+        "${user_config.send}"
+      ],
+      "platform_overrides": {
+        "linux": {
+          "command": "${__dirname}/server/whatsapp-mcp-linux"
+        },
+        "darwin": {
+          "command": "${__dirname}/server/whatsapp-mcp-darwin"
+        },
+        "win32": {
+          "command": "${__dirname}/server/whatsapp-mcp-x86_64-pc-windows-msvc.exe"
+        }
+      }
+    }
+  },
+  "tools_generated": true,
+  "keywords": [
+    "whatsapp",
+    "mcp"
+  ],
+  "license": "AGPL-3.0-only",
+  "privacy_policies": [
+    "https://www.whatsapp.com/legal/privacy-policy"
+  ],
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ]
+  },
+  "user_config": {
+    "send": {
+      "type": "string",
+      "title": "Sending",
+      "description": "confirm asks before each send, allow sends without asking, and off refuses every send.",
+      "default": "confirm"
+    }
+  }
+}

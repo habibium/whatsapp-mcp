@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    # ubuntu-22.04 links glibc 2.35. macos-15 is arm64 and macos-15-intel is x86_64. windows-2025 is x64.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+    env:
+      # Ignored off macOS. Stops the binary requiring the runner's OS version.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Add the target
+        run: rustup target add "${{ matrix.target }}"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release --target "${{ matrix.target }}" -p whatsapp-mcp
+      - name: Package
+        if: runner.os != 'Windows'
+        run: bash packaging/archive.sh "${{ matrix.target }}" "${{ github.ref_name }}"
+      - name: Package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/archive.ps1 -Target "${{ matrix.target }}" -Version "${{ github.ref_name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: bin-*
+      - name: Install git-cliff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=2.14.2
+          asset="git-cliff-${version}-x86_64-unknown-linux-gnu.tar.gz"
+          dir="${RUNNER_TEMP}/git-cliff-src"
+          mkdir -p "$dir"
+          gh release download "v${version}" --repo orhun/git-cliff --pattern "$asset" --dir "$dir"
+          tar -C "$dir" -xzf "$dir/$asset"
+          bin=$(find "$dir" -type f -name git-cliff -print -quit)
+          test -n "$bin"
+          sudo install -m 755 "$bin" /usr/local/bin/git-cliff
+      - name: Install the MCPB CLI
+        run: npm install --prefix "${RUNNER_TEMP}/mcpb" @anthropic-ai/mcpb@2.1.2
+      - name: Fetch tags
+        run: git fetch --tags --force
+      - name: Pack the extension and write the release
+        env:
+          MCPB: ${{ runner.temp }}/mcpb/node_modules/.bin/mcpb
+        run: bash packaging/bundle.sh
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          git fetch --tags --force
+          git tag --points-at HEAD | grep -qx "$tag"
+          gh release create "$tag" --title "$tag" --notes-file notes.md release/*
+
+  # A job's `if` cannot read secrets. This job only records whether the token is set.
+  homebrew-token:
+    name: Homebrew tap token
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - id: check
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Homebrew tap skipped::HOMEBREW_TAP_TOKEN is not set, so habibium/homebrew-tap was not updated."
+          fi
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: homebrew-token
+    if: needs.homebrew-token.outputs.present == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Update the formula
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: bash packaging/update-tap.sh
