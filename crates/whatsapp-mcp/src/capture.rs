@@ -16,7 +16,7 @@ use tokio::{
 use whatsapp_core::{
     contacts::saved_contact,
     device::HistoryRequest,
-    message::{chat_of_jid, read_live},
+    message::{Chat, Live, Reaction, chat_of_jid, read_live},
 };
 use whatsapp_rust::{
     Client, HistorySyncAdmission, HistorySyncCaptureHook, HistorySyncDecision, HistorySyncMetadata,
@@ -107,10 +107,47 @@ impl Inbox {
             .unwrap_or_else(PoisonError::into_inner) = own_jid(number);
     }
 
-    /// Phase 5 calls this once a send is confirmed, so the owner's own message is kept.
-    #[allow(dead_code, reason = "phase 5 calls this once a send is confirmed")]
+    /// Keeps a message this device sent, once WhatsApp has acknowledged it.
     pub fn sent(&self, sent: Sent) {
         let _ = self.inner.changes.send(Change::Sent(sent));
+    }
+
+    /// Keeps the user's own reaction.
+    pub fn reacted(&self, chat: Chat, message_id: String, emoji: String) {
+        let _ = self.inner.changes.send(Change::Incoming(Incoming {
+            chat,
+            lids: Vec::new(),
+            live: Live::Reacted {
+                message_id,
+                reaction: Reaction {
+                    sender_jid: String::new(),
+                    sender_number: None,
+                    from_me: true,
+                    emoji,
+                },
+            },
+        }));
+    }
+
+    /// Keeps an edit of the user's own message.
+    pub fn edited(&self, chat: Chat, message_id: String, text: String, mentions: Vec<String>) {
+        let _ = self.inner.changes.send(Change::Incoming(Incoming {
+            chat,
+            lids: Vec::new(),
+            live: Live::Edited {
+                message_id,
+                text: Some(text),
+                mentions,
+            },
+        }));
+    }
+
+    /// Drops a message this device deleted.
+    pub fn removed(&self, chat: Chat, message_id: String) {
+        let _ = self
+            .inner
+            .changes
+            .send(Change::Removed { chat, message_id });
     }
 
     /// Group names, and one replay of the address book if this device has never finished one.

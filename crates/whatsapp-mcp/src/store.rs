@@ -10,6 +10,7 @@ use whatsapp_core::{
     contacts::ContactRecord,
     device::HistoryRequest,
     history::{self, Deferred, Imported},
+    media::MediaRef,
     message::{Chat, Kind, Live, Reaction, Record},
 };
 use whatsapp_rust::wacore::store::error::{Result as StoreResult, StoreError};
@@ -52,7 +53,7 @@ pub struct Incoming {
     pub lids: Vec<(String, String)>,
 }
 
-/// A text this device sent. Phase 5 calls this once the send is confirmed.
+/// A message this device sent, once WhatsApp has acknowledged it.
 pub struct Sent {
     /// The chat it was sent to.
     pub chat: Chat,
@@ -60,7 +61,7 @@ pub struct Sent {
     pub message_id: String,
     /// The owner's jid.
     pub sender_jid: String,
-    /// The text.
+    /// The text, or a caption.
     pub text: String,
     /// The id of the message this one answers.
     pub reply_to: Option<String>,
@@ -68,6 +69,62 @@ pub struct Sent {
     pub mentions: Vec<String>,
     /// When it was sent.
     pub at: DateTime<Utc>,
+    /// What kind of message it is.
+    pub kind: Kind,
+    /// A document's file name.
+    pub file_name: Option<String>,
+    /// Where to fetch the file from later.
+    pub media: Option<Box<MediaRef>>,
+}
+
+/// Sends already counted in the rolling minute and the rolling day.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SendCounts {
+    /// When the latest counted send was, in milliseconds.
+    pub last_ms: Option<i64>,
+    /// Sends in the last 60 seconds.
+    pub minute_count: u32,
+    /// The oldest of those, in milliseconds.
+    pub minute_oldest_ms: Option<i64>,
+    /// Sends in the last 24 hours.
+    pub day_count: u32,
+    /// The oldest of those, in milliseconds.
+    pub day_oldest_ms: Option<i64>,
+}
+
+/// A kept message a send or an edit needs to find.
+#[derive(Clone, Debug)]
+pub struct KeptMessage {
+    /// WhatsApp's id.
+    pub message_id: String,
+    /// The chat jid it is stored under.
+    pub chat_jid: String,
+    /// Whether the account itself wrote it.
+    pub from_me: bool,
+    /// Who wrote it.
+    pub sender_jid: String,
+    /// Its text.
+    pub body: Option<String>,
+    /// When it was sent, in milliseconds.
+    pub sent_at_ms: i64,
+}
+
+/// The name and number a confirmation dialog shows.
+#[derive(Clone, Debug)]
+pub struct ChatFace {
+    /// A saved name, or a group's name.
+    pub name: Option<String>,
+    /// A phone number, for a direct chat.
+    pub number: Option<String>,
+}
+
+/// An incoming message this device has not sent a read receipt for.
+#[derive(Clone, Debug)]
+pub struct Unread {
+    /// WhatsApp's id.
+    pub message_id: String,
+    /// Who wrote it.
+    pub sender_jid: String,
 }
 
 /// One change to apply.
@@ -95,8 +152,7 @@ pub enum Change {
         /// The subject.
         name: String,
     },
-    /// A message this device sent. Phase 5 calls this once a send is confirmed.
-    #[allow(dead_code, reason = "phase 5 calls this once a send is confirmed")]
+    /// A message this device sent, once WhatsApp has acknowledged it.
     Sent(Sent),
     /// One message deleted.
     Removed {
@@ -212,6 +268,64 @@ impl Store {
     /// Saves `value` under `key`.
     pub async fn set_meta(&self, key: String, value: String) -> StoreResult<()> {
         self.write(move |connection| set_meta(connection, &key, &value).map_err(db))
+            .await
+    }
+
+    /// How many sends are inside the rolling minute and the rolling day, at `now_ms`.
+    pub async fn send_counts(&self, now_ms: i64) -> StoreResult<SendCounts> {
+        self.read(move |connection| send_counts(connection, now_ms).map_err(db))
+            .await
+    }
+
+    /// Records one send at `at_ms`, and drops counts older than two days.
+    pub async fn record_send(&self, at_ms: i64) -> StoreResult<()> {
+        self.write(move |connection| record_send(connection, at_ms).map_err(db))
+            .await
+    }
+
+    /// A kept message with this id in one of `chats`.
+    pub async fn find_message(
+        &self,
+        message_id: String,
+        chats: Vec<String>,
+    ) -> StoreResult<Option<KeptMessage>> {
+        self.read(move |connection| find_message(connection, &message_id, &chats).map_err(db))
+            .await
+    }
+
+    /// Group and direct jids a phone number's messages might be stored under.
+    pub async fn chat_jids(&self, phone: String) -> StoreResult<Vec<String>> {
+        self.read(move |connection| chat_jids(connection, &phone).map_err(db))
+            .await
+    }
+
+    /// The name and number to show for a chat.
+    pub async fn face(&self, jid: String, number: Option<String>) -> StoreResult<ChatFace> {
+        self.read(move |connection| face(connection, &jid, number.as_deref()).map_err(db))
+            .await
+    }
+
+    /// The newest incoming messages in `chat` this device has not receipted, up to 30.
+    pub async fn unread(&self, chat: String) -> StoreResult<Vec<Unread>> {
+        self.read(move |connection| unread(connection, &chat).map_err(db))
+            .await
+    }
+
+    /// Marks `ids` in `chat` as receipted.
+    pub async fn mark_read(&self, chat: String, ids: Vec<String>) -> StoreResult<()> {
+        self.write(move |connection| mark_read(connection, &chat, &ids).map_err(db))
+            .await
+    }
+
+    /// A contact's saved name, by phone number.
+    pub async fn name_for(&self, phone: String) -> StoreResult<Option<String>> {
+        self.read(move |connection| name_for(connection, &phone).map_err(db))
+            .await
+    }
+
+    /// Groups stored from an earlier connection.
+    pub async fn saved_groups(&self) -> StoreResult<Vec<(String, Option<String>)>> {
+        self.read(|connection| saved_groups(connection).map_err(db))
             .await
     }
 
@@ -337,13 +451,13 @@ fn apply_sent(connection: &mut SqliteConnection, sent: &Sent) -> Result<(), dies
         sender_jid: sent.sender_jid.clone(),
         sender_number: None,
         sender_name: None,
-        kind: Kind::Text,
-        text: Some(sent.text.clone()),
-        file_name: None,
+        kind: sent.kind,
+        text: Some(sent.text.clone()).filter(|text| !text.is_empty()),
+        file_name: sent.file_name.clone(),
         reply_to: sent.reply_to.clone(),
         mentions: sent.mentions.clone(),
         edited: false,
-        media: None,
+        media: sent.media.clone(),
         reactions: Vec::new(),
     };
     insert_record(
@@ -1047,6 +1161,258 @@ const fn chat_kind(chat: &Chat) -> &'static str {
     }
 }
 
+const MINUTE_MS: i64 = 60_000;
+const DAY_MS: i64 = 86_400_000;
+
+fn send_counts(
+    connection: &mut SqliteConnection,
+    now_ms: i64,
+) -> Result<SendCounts, diesel::result::Error> {
+    let minute = span_since(connection, now_ms - MINUTE_MS)?;
+    let day = span_since(connection, now_ms - DAY_MS)?;
+    Ok(SendCounts {
+        last_ms: latest_send(connection)?,
+        minute_count: minute.0,
+        minute_oldest_ms: minute.1,
+        day_count: day.0,
+        day_oldest_ms: day.1,
+    })
+}
+
+fn span_since(
+    connection: &mut SqliteConnection,
+    since_ms: i64,
+) -> Result<(u32, Option<i64>), diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+        #[diesel(sql_type = Nullable<BigInt>)]
+        oldest: Option<i64>,
+    }
+    let row =
+        sql_query("SELECT COUNT(*) AS n, MIN(sent_at) AS oldest FROM sends WHERE sent_at > ?")
+            .bind::<BigInt, _>(since_ms)
+            .get_result::<Row>(connection)?;
+    Ok((u32::try_from(row.n).unwrap_or(u32::MAX), row.oldest))
+}
+
+fn latest_send(connection: &mut SqliteConnection) -> Result<Option<i64>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Nullable<BigInt>)]
+        last: Option<i64>,
+    }
+    Ok(sql_query("SELECT MAX(sent_at) AS last FROM sends")
+        .get_result::<Row>(connection)?
+        .last)
+}
+
+fn record_send(connection: &mut SqliteConnection, at_ms: i64) -> Result<(), diesel::result::Error> {
+    sql_query("DELETE FROM sends WHERE sent_at < ?")
+        .bind::<BigInt, _>(at_ms - 2 * DAY_MS)
+        .execute(connection)?;
+    sql_query("INSERT INTO sends (sent_at) VALUES (?)")
+        .bind::<BigInt, _>(at_ms)
+        .execute(connection)?;
+    Ok(())
+}
+
+fn find_message(
+    connection: &mut SqliteConnection,
+    message_id: &str,
+    chats: &[String],
+) -> Result<Option<KeptMessage>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        chat_jid: String,
+        #[diesel(sql_type = Integer)]
+        from_me: i32,
+        #[diesel(sql_type = Text)]
+        sender_jid: String,
+        #[diesel(sql_type = Nullable<Text>)]
+        body: Option<String>,
+        #[diesel(sql_type = BigInt)]
+        sent_at: i64,
+    }
+    let rows = sql_query(
+        "SELECT chat_jid, from_me, sender_jid, body, sent_at FROM messages WHERE message_id = ?",
+    )
+    .bind::<Text, _>(message_id)
+    .load::<Row>(connection)?;
+    let Some(row) = rows
+        .into_iter()
+        .find(|row| chats.iter().any(|chat| chat == &row.chat_jid))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(KeptMessage {
+        message_id: message_id.to_owned(),
+        chat_jid: row.chat_jid,
+        from_me: row.from_me != 0,
+        sender_jid: row.sender_jid,
+        body: row.body,
+        sent_at_ms: row.sent_at,
+    }))
+}
+
+fn chat_jids(
+    connection: &mut SqliteConnection,
+    phone: &str,
+) -> Result<Vec<String>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        lid: String,
+    }
+    let mut jids = vec![format!("{phone}@s.whatsapp.net")];
+    let lids = sql_query("SELECT lid FROM lids WHERE phone_number = ?")
+        .bind::<Text, _>(phone)
+        .load::<Row>(connection)?;
+    jids.extend(lids.into_iter().map(|row| format!("{}@lid", row.lid)));
+    Ok(jids)
+}
+
+fn face(
+    connection: &mut SqliteConnection,
+    jid: &str,
+    number: Option<&str>,
+) -> Result<ChatFace, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Name {
+        #[diesel(sql_type = Nullable<Text>)]
+        name: Option<String>,
+    }
+    #[derive(diesel::QueryableByName)]
+    struct Contact {
+        #[diesel(sql_type = Nullable<Text>)]
+        address_book_name: Option<String>,
+        #[diesel(sql_type = Nullable<Text>)]
+        first_name: Option<String>,
+        #[diesel(sql_type = Nullable<Text>)]
+        phone_number: Option<String>,
+    }
+    let group = jid.ends_with("@g.us");
+    let chat_name = sql_query("SELECT name FROM chats WHERE jid = ?")
+        .bind::<Text, _>(jid)
+        .get_result::<Name>(connection)
+        .optional()?
+        .and_then(|row| row.name);
+    let contact = if group {
+        None
+    } else {
+        sql_query(
+            "SELECT address_book_name, first_name, phone_number FROM contacts
+             WHERE jid = ? OR phone_number = ? LIMIT 1",
+        )
+        .bind::<Text, _>(jid)
+        .bind::<Nullable<Text>, _>(number)
+        .get_result::<Contact>(connection)
+        .optional()?
+    };
+    let name = if group {
+        chat_name
+    } else if let Some(contact) = &contact {
+        contact
+            .address_book_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                contact
+                    .first_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+            })
+            .or(chat_name)
+    } else {
+        chat_name
+    };
+    let number = number.map(str::to_owned).or_else(|| {
+        contact.and_then(|contact| contact.phone_number.filter(|phone| !phone.is_empty()))
+    });
+    Ok(ChatFace {
+        name: name.filter(|name| !name.trim().is_empty()),
+        number,
+    })
+}
+
+fn unread(
+    connection: &mut SqliteConnection,
+    chat: &str,
+) -> Result<Vec<Unread>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        message_id: String,
+        #[diesel(sql_type = Text)]
+        sender_jid: String,
+    }
+    let rows = sql_query(
+        "SELECT message_id, sender_jid FROM messages
+         WHERE chat_jid = ? AND from_me = 0 AND read_receipt = 0
+         ORDER BY sent_at DESC LIMIT 30",
+    )
+    .bind::<Text, _>(chat)
+    .load::<Row>(connection)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Unread {
+            message_id: row.message_id,
+            sender_jid: row.sender_jid,
+        })
+        .collect())
+}
+
+fn mark_read(
+    connection: &mut SqliteConnection,
+    chat: &str,
+    ids: &[String],
+) -> Result<(), diesel::result::Error> {
+    for id in ids {
+        sql_query("UPDATE messages SET read_receipt = 1 WHERE chat_jid = ? AND message_id = ?")
+            .bind::<Text, _>(chat)
+            .bind::<Text, _>(id)
+            .execute(connection)?;
+    }
+    Ok(())
+}
+
+fn name_for(
+    connection: &mut SqliteConnection,
+    phone: &str,
+) -> Result<Option<String>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Nullable<Text>)]
+        name: Option<String>,
+    }
+    Ok(sql_query(
+        "SELECT COALESCE(address_book_name, first_name, push_name) AS name
+             FROM contacts WHERE phone_number = ? LIMIT 1",
+    )
+    .bind::<Text, _>(phone)
+    .get_result::<Row>(connection)
+    .optional()?
+    .and_then(|row| row.name.filter(|name| !name.trim().is_empty())))
+}
+
+fn saved_groups(
+    connection: &mut SqliteConnection,
+) -> Result<Vec<(String, Option<String>)>, diesel::result::Error> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        jid: String,
+        #[diesel(sql_type = Nullable<Text>)]
+        name: Option<String>,
+    }
+    let rows =
+        sql_query("SELECT jid, name FROM chats WHERE kind = 'group' ORDER BY COALESCE(name, jid)")
+            .load::<Row>(connection)?;
+    Ok(rows.into_iter().map(|row| (row.jid, row.name)).collect())
+}
+
 const fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Text => "text",
@@ -1329,6 +1695,66 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn send_counts_survive_reopening_the_database() {
+        let dir = TempDir::new();
+        let database = db::open(dir.paths()).await.unwrap();
+        let store = Store::new(&database);
+        let at = chrono::Utc::now().timestamp_millis();
+        store.record_send(at).await.unwrap();
+        drop(store);
+        drop(database);
+        let database = db::open(dir.paths()).await.unwrap();
+        let store = Store::new(&database);
+        let counts = store.send_counts(at).await.unwrap();
+        assert_eq!(counts.minute_count, 1);
+        assert_eq!(counts.day_count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_sent_file_keeps_its_media_reference() {
+        let (_dir, _database, store) = setup().await;
+        let media = whatsapp_core::media::MediaRef {
+            direct_path: "/v/t1".to_owned(),
+            media_key: "a2V5".to_owned(),
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: Some(12),
+            mime_type: Some("application/pdf".to_owned()),
+        };
+        store
+            .apply(Change::Sent(Sent {
+                chat: Chat::Number(ADA.to_owned()),
+                message_id: "S1".to_owned(),
+                sender_jid: format!("{ADA}@s.whatsapp.net"),
+                text: "See the notes".to_owned(),
+                reply_to: None,
+                mentions: Vec::new(),
+                at: chrono::Utc::now(),
+                kind: Kind::Document,
+                file_name: Some("notes.pdf".to_owned()),
+                media: Some(Box::new(media)),
+            }))
+            .await
+            .unwrap();
+        let stored = store
+            .read(|connection| {
+                #[derive(diesel::QueryableByName)]
+                struct Row {
+                    #[diesel(sql_type = Nullable<Text>)]
+                    media: Option<String>,
+                }
+                let row = sql_query("SELECT media FROM messages WHERE message_id = 'S1'")
+                    .get_result::<Row>(connection)
+                    .map_err(db)?;
+                Ok(row.media)
+            })
+            .await
+            .unwrap();
+        let stored = stored.expect("the media reference");
+        assert!(stored.contains("/v/t1"), "{stored}");
     }
 
     #[tokio::test]

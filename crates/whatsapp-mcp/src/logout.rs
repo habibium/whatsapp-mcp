@@ -82,7 +82,15 @@ fn confirmed(yes: bool) -> anyhow::Result<bool> {
 
 async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Unlink {
     let inbox = Inbox::start(database, history, None);
-    let mut running = match client::spawn_bot(database, history, None, &inbox).await {
+    let mut running = match client::spawn_bot(
+        database,
+        history,
+        None,
+        &inbox,
+        &whatsapp_core::send::Acks::default(),
+    )
+    .await
+    {
         Ok(running) => running,
         Err(error) => {
             tracing::warn!("couldn't start a client to unlink: {error:#}");

@@ -1,0 +1,1009 @@
+//! WhatsApp actions behind [`Sender`], so a test can answer them without a connection.
+
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use tokio::{sync::watch, time::timeout};
+use whatsapp_core::{
+    media::MediaRef,
+    message::{Chat, Kind, chat_of_jid},
+    send::{
+        self, Extras, Recipient, SendFailure, acknowledged, confirmed, contact_message,
+        edit_message, location_message, react_and_confirm, registered, revoke_message,
+        send_and_confirm, send_voice_and_confirm,
+    },
+};
+use whatsapp_rust::{
+    ChatActivity, GroupCreateOptions, GroupDescription, GroupParticipantOptions, GroupSubject,
+    MemberAddMode, MessageId, MessageRef, PreviousDescription, ProfilePictureRequest,
+    ProfilePictureTarget, ProfilePictureType, TextStatusExpiry,
+    prelude::{Client, Jid, Server},
+    wacore::types::message::AddressingMode,
+};
+
+/// An async result the [`Sender`] trait can return.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+const SEND_LIMIT: Duration = Duration::from_secs(20);
+
+/// Why an action didn't happen.
+#[derive(Debug, thiserror::Error)]
+pub enum ActError {
+    /// The send itself failed.
+    #[error(transparent)]
+    Send(#[from] SendFailure),
+    /// A sentence for the agent.
+    #[error("{0}")]
+    Say(String),
+}
+
+/// One action on WhatsApp.
+pub enum Op {
+    /// A text, a file, or a voice note.
+    Send {
+        /// Where it goes.
+        to: Recipient,
+        /// The text, or a caption. Empty for a voice note.
+        body: String,
+        /// A quote, tags, or a file.
+        extras: Extras,
+        /// Send the file as a voice note.
+        voice: bool,
+        /// The message this one quotes.
+        reply_to: Option<String>,
+    },
+    /// A reaction. An empty emoji takes it back.
+    React {
+        /// The chat.
+        to: Recipient,
+        /// The message.
+        target: send::ReactTarget,
+        /// The emoji, or empty.
+        emoji: String,
+    },
+    /// An edit of the user's own message.
+    Edit {
+        /// The chat.
+        to: Recipient,
+        /// The message.
+        message_id: String,
+        /// The new text.
+        body: String,
+        /// Numbers tagged in the new text.
+        mentions: Vec<String>,
+    },
+    /// Delete the user's own message for everyone.
+    Revoke {
+        /// The chat.
+        to: Recipient,
+        /// The message.
+        message_id: String,
+    },
+    /// Delete a message on this account only.
+    DeleteForMe {
+        /// The chat jid.
+        chat: String,
+        /// The message.
+        message_id: String,
+        /// Who wrote it, in a group.
+        sender: Option<String>,
+        /// Whether the user wrote it.
+        from_me: bool,
+        /// When it was sent, in milliseconds.
+        sent_at_ms: i64,
+    },
+    /// Read receipts.
+    MarkRead {
+        /// The chat jid.
+        chat: String,
+        /// Message id and, in a group, who wrote it.
+        items: Vec<(String, Option<String>)>,
+    },
+    /// Typing, recording, or paused.
+    Presence {
+        /// The chat jid.
+        chat: String,
+        /// Which one.
+        state: Presence,
+    },
+    /// A poll.
+    Poll {
+        /// The chat.
+        to: Recipient,
+        /// The question.
+        question: String,
+        /// The choices.
+        options: Vec<String>,
+        /// How many choices a person may pick.
+        selectable: u32,
+    },
+    /// A location.
+    Location {
+        /// The chat.
+        to: Recipient,
+        /// Degrees north.
+        latitude: f64,
+        /// Degrees east.
+        longitude: f64,
+        /// A place name.
+        name: Option<String>,
+        /// A street address.
+        address: Option<String>,
+    },
+    /// A contact card.
+    Contact {
+        /// The chat.
+        to: Recipient,
+        /// The person's name.
+        name: String,
+        /// Their phone number, as written on the card.
+        phone: String,
+    },
+    /// Groups the user is in.
+    ListGroups,
+    /// One group's details.
+    GroupInfo {
+        /// The group jid.
+        jid: String,
+    },
+    /// A new group.
+    CreateGroup {
+        /// Its name.
+        name: String,
+        /// Phone numbers to add.
+        members: Vec<String>,
+    },
+    /// A group's name, description, or picture.
+    UpdateGroup {
+        /// The group jid.
+        jid: String,
+        /// A new name.
+        name: Option<String>,
+        /// A new description. Empty clears it.
+        description: Option<String>,
+        /// A JPEG.
+        picture: Option<Vec<u8>>,
+    },
+    /// Add people to a group.
+    AddParticipants {
+        /// The group jid.
+        jid: String,
+        /// Phone numbers.
+        members: Vec<String>,
+    },
+    /// Remove people from a group.
+    RemoveParticipants {
+        /// The group jid.
+        jid: String,
+        /// Phone numbers.
+        members: Vec<String>,
+    },
+    /// Leave a group.
+    LeaveGroup {
+        /// The group jid.
+        jid: String,
+    },
+    /// The user's profile.
+    Profile,
+    /// The user's about text.
+    SetStatus {
+        /// The text.
+        text: String,
+    },
+}
+
+/// Typing, recording a voice note, or clearing that.
+#[derive(Clone, Copy, Debug)]
+pub enum Presence {
+    /// Typing.
+    Typing,
+    /// Recording a voice note.
+    Recording,
+    /// Neither.
+    Paused,
+}
+
+/// A message WhatsApp accepted.
+#[derive(Clone, Debug)]
+pub struct Delivery {
+    /// The chat it went to.
+    pub chat: Chat,
+    /// WhatsApp's id.
+    pub message_id: String,
+    /// The text, after tags were rewritten.
+    pub text: String,
+    /// Who it tags.
+    pub mentions: Vec<String>,
+    /// What kind of message it is.
+    pub kind: Kind,
+    /// A document's name.
+    pub file_name: Option<String>,
+    /// Where to fetch the file from later.
+    pub media: Option<Box<MediaRef>>,
+    /// The message it quotes.
+    pub reply_to: Option<String>,
+}
+
+/// A group in a list.
+#[derive(Clone, Debug)]
+pub struct GroupHead {
+    /// Its jid.
+    pub jid: String,
+    /// Its name.
+    pub name: Option<String>,
+}
+
+/// One member.
+#[derive(Clone, Debug)]
+pub struct MemberFacts {
+    /// As WhatsApp addresses them.
+    pub jid: String,
+    /// Their phone number, when it is known.
+    pub number: Option<String>,
+    /// Whether they are an admin.
+    pub admin: bool,
+}
+
+/// A group's details.
+#[derive(Clone, Debug)]
+pub struct GroupFacts {
+    /// Its jid.
+    pub jid: String,
+    /// Its name.
+    pub name: Option<String>,
+    /// Its description.
+    pub description: Option<String>,
+    /// Its members.
+    pub members: Vec<MemberFacts>,
+    /// Only admins can send.
+    pub only_admins_send: bool,
+    /// Only admins can change the group's info.
+    pub only_admins_edit: bool,
+    /// Joining needs approval.
+    pub approval_to_join: bool,
+    /// Who can add people.
+    pub who_can_add: Option<String>,
+    /// The invite link, when the user is an admin.
+    pub invite_link: Option<String>,
+}
+
+/// The user's own profile.
+#[derive(Clone, Debug)]
+pub struct ProfileFacts {
+    /// The name shown to other people.
+    pub name: Option<String>,
+    /// The about text.
+    pub about: Option<String>,
+    /// The profile picture's URL.
+    pub picture_url: Option<String>,
+}
+
+/// What an action did.
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    /// A message WhatsApp accepted.
+    Sent(Delivery),
+    /// The groups the user is in.
+    Groups(Vec<GroupHead>),
+    /// One group.
+    Group(GroupFacts),
+    /// The user's profile.
+    Profile(ProfileFacts),
+    /// An action that isn't a new message. The string says what happened.
+    Done(String),
+}
+
+/// Sends and changes WhatsApp. Tests use a fake.
+pub trait Sender: Send + Sync {
+    /// Runs `op`.
+    fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>>;
+}
+
+/// The real client.
+pub struct Live {
+    clients: watch::Receiver<Option<Arc<Client>>>,
+    acks: send::Acks,
+}
+
+impl Live {
+    /// `clients` publishes the connected client. `acks` is the same map the event handler settles.
+    #[must_use]
+    pub const fn new(clients: watch::Receiver<Option<Arc<Client>>>, acks: send::Acks) -> Self {
+        Self { clients, acks }
+    }
+
+    fn client(&self) -> Result<Arc<Client>, ActError> {
+        self.clients
+            .borrow()
+            .clone()
+            .ok_or(ActError::Send(SendFailure::Offline))
+    }
+
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the client stays for the whole WhatsApp call"
+    )]
+    async fn run(&self, op: Op) -> Result<Outcome, ActError> {
+        let client = self.client()?;
+        let acks = self.acks.clone();
+        match op {
+            Op::Send {
+                to,
+                body,
+                extras,
+                voice,
+                reply_to,
+            } => send_one(client, acks, to, body, extras, voice, reply_to).await,
+            Op::React { to, target, emoji } => react(client, acks, to, target, emoji).await,
+            Op::Edit {
+                to,
+                message_id,
+                body,
+                mentions,
+            } => edit(client, acks, to, message_id, body, mentions).await,
+            Op::Revoke { to, message_id } => revoke(client, acks, to, message_id).await,
+            Op::DeleteForMe {
+                chat,
+                message_id,
+                sender,
+                from_me,
+                sent_at_ms,
+            } => delete_for_me(&client, chat, message_id, sender, from_me, sent_at_ms).await,
+            Op::MarkRead { chat, items } => mark_read(&client, chat, items).await,
+            Op::Presence { chat, state } => presence(&client, chat, state).await,
+            Op::Poll {
+                to,
+                question,
+                options,
+                selectable,
+            } => poll(&client, acks, to, question, options, selectable).await,
+            Op::Location {
+                to,
+                latitude,
+                longitude,
+                name,
+                address,
+            } => locate(&client, acks, to, latitude, longitude, name, address).await,
+            Op::Contact { to, name, phone } => contact_card(&client, acks, to, name, phone).await,
+            Op::ListGroups => list_groups(&client).await,
+            Op::GroupInfo { jid } => group_info(&client, &jid).await,
+            Op::CreateGroup { name, members } => create_group(&client, name, members).await,
+            Op::UpdateGroup {
+                jid,
+                name,
+                description,
+                picture,
+            } => update_group(&client, jid, name, description, picture).await,
+            Op::AddParticipants { jid, members } => {
+                change_members(&client, jid, members, true).await
+            }
+            Op::RemoveParticipants { jid, members } => {
+                change_members(&client, jid, members, false).await
+            }
+            Op::LeaveGroup { jid } => leave_group(&client, jid).await,
+            Op::Profile => profile(&client).await,
+            Op::SetStatus { text } => set_status(&client, text).await,
+        }
+    }
+}
+
+impl Sender for Live {
+    fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
+        Box::pin(self.run(op))
+    }
+}
+
+/// A sender that never connects. Reading tests use it.
+#[cfg_attr(not(test), allow(dead_code, reason = "reading tests construct it"))]
+pub struct Disconnected;
+
+impl Sender for Disconnected {
+    fn perform(&self, _op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
+        Box::pin(async { Err(ActError::Send(SendFailure::Offline)) })
+    }
+}
+
+/// Counts calls and answers with one fixed message. The integration test uses it.
+#[cfg(test)]
+pub struct Recorder {
+    calls: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(test)]
+impl Recorder {
+    /// A recorder that has not been called.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// How many actions it was asked to perform.
+    #[must_use]
+    pub fn calls(&self) -> u32 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Sender for Recorder {
+    fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            let (chat, text) = match op {
+                Op::Send { to, body, .. } => (chat_of_recipient(&to), body),
+                _ => (Chat::Number("8801700000001".to_owned()), String::new()),
+            };
+            Ok(Outcome::Sent(Delivery {
+                chat,
+                message_id: "M1".to_owned(),
+                text,
+                mentions: Vec::new(),
+                kind: Kind::Text,
+                file_name: None,
+                media: None,
+                reply_to: None,
+            }))
+        })
+    }
+}
+
+#[cfg(test)]
+fn chat_of_recipient(to: &Recipient) -> Chat {
+    match to {
+        Recipient::Group(id) => Chat::Group(id.clone()),
+        Recipient::Number(number) | Recipient::ExactNumber(number) => Chat::Number(number.clone()),
+    }
+}
+
+fn refused(error: impl std::fmt::Display) -> ActError {
+    tracing::debug!("{error}");
+    ActError::Say("WhatsApp didn't accept that. Check get_status, then try again.".to_owned())
+}
+
+fn unanswered() -> ActError {
+    ActError::Say("WhatsApp didn't answer. Check get_status and try again.".to_owned())
+}
+
+async fn limited<T, F>(limit: Duration, work: F) -> Result<T, ActError>
+where
+    F: std::future::Future<Output = Result<T, ActError>>,
+{
+    timeout(limit, work).await.map_err(|_| unanswered())?
+}
+
+fn chat_of(jid: &Jid) -> Chat {
+    chat_of_jid(jid).unwrap_or_else(|| Chat::Number(jid.user.to_string()))
+}
+
+async fn resolve(client: &Client, to: Recipient) -> Result<Jid, SendFailure> {
+    match to {
+        Recipient::Number(number) => registered(client, number, false).await,
+        Recipient::ExactNumber(number) => registered(client, number, true).await,
+        Recipient::Group(id) => id.parse().map_err(|_| SendFailure::Failed),
+    }
+}
+
+async fn person(client: &Client, raw: &str) -> Result<Jid, ActError> {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(ActError::Say(format!("`{raw}` isn't a phone number.")));
+    }
+    registered(client, digits, false)
+        .await
+        .map_err(ActError::Send)
+}
+
+async fn own_participant(client: &Client, jid: &Jid) -> Result<Option<String>, SendFailure> {
+    if jid.server != Server::Group {
+        return Ok(None);
+    }
+    let routing = timeout(REQUEST_LIMIT, client.groups().routing_info(jid))
+        .await
+        .map_err(|_| SendFailure::Unreachable)?
+        .map_err(|_| SendFailure::Unreachable)?;
+    let own = match routing.addressing_mode {
+        AddressingMode::Lid => client.lid(),
+        AddressingMode::Pn => client.pn(),
+    };
+    Ok(Some(
+        own.ok_or(SendFailure::Failed)?.to_non_ad().to_string(),
+    ))
+}
+
+fn sent_delivery(sent: send::Sent, reply_to: Option<String>) -> Outcome {
+    Outcome::Sent(Delivery {
+        chat: chat_of(&sent.chat),
+        message_id: sent.id,
+        text: sent.text,
+        mentions: sent.mentions,
+        kind: sent.kind,
+        file_name: sent.file_name,
+        media: sent.media,
+        reply_to,
+    })
+}
+
+async fn send_one(
+    client: Arc<Client>,
+    acks: send::Acks,
+    to: Recipient,
+    body: String,
+    extras: Extras,
+    voice: bool,
+    reply_to: Option<String>,
+) -> Result<Outcome, ActError> {
+    let sent = if voice {
+        send_voice_and_confirm(client, acks, to, extras).await?
+    } else {
+        send_and_confirm(client, acks, to, body, extras).await?
+    };
+    Ok(sent_delivery(sent, reply_to))
+}
+
+async fn react(
+    client: Arc<Client>,
+    acks: send::Acks,
+    to: Recipient,
+    target: send::ReactTarget,
+    emoji: String,
+) -> Result<Outcome, ActError> {
+    react_and_confirm(&client, &acks, to, target, &emoji).await?;
+    let message = if emoji.is_empty() {
+        "Took the reaction back."
+    } else {
+        "Sent the reaction."
+    };
+    Ok(Outcome::Done(message.to_owned()))
+}
+
+async fn edit(
+    client: Arc<Client>,
+    acks: send::Acks,
+    to: Recipient,
+    message_id: String,
+    body: String,
+    mentions: Vec<String>,
+) -> Result<Outcome, ActError> {
+    let jid = resolve(&client, to).await?;
+    let (text, mentions) = send::tagged(&client, &jid, body, mentions).await;
+    let participant = own_participant(&client, &jid).await?;
+    let message = edit_message(
+        &jid,
+        &message_id,
+        participant,
+        text.clone(),
+        mentions.clone(),
+    );
+    confirmed(&client, &acks, &jid, message).await?;
+    Ok(Outcome::Sent(Delivery {
+        chat: chat_of(&jid),
+        message_id,
+        text,
+        mentions,
+        kind: Kind::Text,
+        file_name: None,
+        media: None,
+        reply_to: None,
+    }))
+}
+
+async fn revoke(
+    client: Arc<Client>,
+    acks: send::Acks,
+    to: Recipient,
+    message_id: String,
+) -> Result<Outcome, ActError> {
+    let jid = resolve(&client, to).await?;
+    confirmed(&client, &acks, &jid, revoke_message(&jid, &message_id)).await?;
+    Ok(Outcome::Done(
+        "Deleted the message for everyone.".to_owned(),
+    ))
+}
+
+async fn delete_for_me(
+    client: &Client,
+    chat: String,
+    message_id: String,
+    sender: Option<String>,
+    from_me: bool,
+    sent_at_ms: i64,
+) -> Result<Outcome, ActError> {
+    let chat = parse_jid(&chat)?;
+    let id = MessageId::new(&message_id)
+        .map_err(|_| ActError::Say("That message id isn't one WhatsApp uses.".to_owned()))?;
+    let sender = sender.and_then(|sender| sender.parse().ok());
+    let target = MessageRef::new(&chat, id, sender.as_ref(), from_me)
+        .map_err(|_| ActError::Say("That message can't be deleted from here.".to_owned()))?;
+    limited(REQUEST_LIMIT, async {
+        client
+            .chat_actions()
+            .delete_message_for_me(&target, true, Some(sent_at_ms))
+            .await
+            .map_err(refused)
+    })
+    .await?;
+    Ok(Outcome::Done(
+        "Deleted the message on this account.".to_owned(),
+    ))
+}
+
+async fn mark_read(
+    client: &Client,
+    chat: String,
+    items: Vec<(String, Option<String>)>,
+) -> Result<Outcome, ActError> {
+    let jid = parse_jid(&chat)?;
+    let mut grouped: HashMap<Option<String>, Vec<String>> = HashMap::new();
+    for (id, sender) in items {
+        grouped.entry(sender).or_default().push(id);
+    }
+    for (sender, ids) in grouped {
+        let sender = sender.and_then(|sender| sender.parse().ok());
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        limited(REQUEST_LIMIT, async {
+            client
+                .mark_as_read(&jid, sender.as_ref(), &refs)
+                .await
+                .map_err(refused)
+        })
+        .await?;
+    }
+    Ok(Outcome::Done("Marked the messages as read.".to_owned()))
+}
+
+async fn presence(client: &Client, chat: String, state: Presence) -> Result<Outcome, ActError> {
+    let jid = parse_jid(&chat)?;
+    let activity = match state {
+        Presence::Typing => ChatActivity::Typing,
+        Presence::Recording => ChatActivity::RecordingAudio,
+        Presence::Paused => ChatActivity::Idle,
+    };
+    limited(SEND_LIMIT, async {
+        client
+            .chatstate()
+            .send(&jid, activity)
+            .await
+            .map_err(refused)
+    })
+    .await?;
+    Ok(Outcome::Done(match state {
+        Presence::Typing => "Showing typing.".to_owned(),
+        Presence::Recording => "Showing recording.".to_owned(),
+        Presence::Paused => "Cleared typing.".to_owned(),
+    }))
+}
+
+async fn poll(
+    client: &Client,
+    acks: send::Acks,
+    to: Recipient,
+    question: String,
+    options: Vec<String>,
+    selectable: u32,
+) -> Result<Outcome, ActError> {
+    let jid = resolve(client, to).await?;
+    let created = limited(SEND_LIMIT, async {
+        client
+            .polls()
+            .create(jid.clone(), &question, &options, selectable)
+            .await
+            .map_err(refused)
+    })
+    .await?;
+    let message_id = created.send_result().message_id.as_str().to_owned();
+    acknowledged(&acks, &message_id).await?;
+    Ok(Outcome::Sent(Delivery {
+        chat: chat_of(&jid),
+        message_id,
+        text: question,
+        mentions: Vec::new(),
+        kind: Kind::Poll,
+        file_name: None,
+        media: None,
+        reply_to: None,
+    }))
+}
+
+async fn locate(
+    client: &Client,
+    acks: send::Acks,
+    to: Recipient,
+    latitude: f64,
+    longitude: f64,
+    name: Option<String>,
+    address: Option<String>,
+) -> Result<Outcome, ActError> {
+    let jid = resolve(client, to).await?;
+    let text = name
+        .clone()
+        .unwrap_or_else(|| format!("{latitude}, {longitude}"));
+    let message = location_message(latitude, longitude, name, address);
+    let message_id = confirmed(client, &acks, &jid, message).await?;
+    Ok(Outcome::Sent(Delivery {
+        chat: chat_of(&jid),
+        message_id,
+        text,
+        mentions: Vec::new(),
+        kind: Kind::Location,
+        file_name: None,
+        media: None,
+        reply_to: None,
+    }))
+}
+
+async fn contact_card(
+    client: &Client,
+    acks: send::Acks,
+    to: Recipient,
+    name: String,
+    phone: String,
+) -> Result<Outcome, ActError> {
+    let jid = resolve(client, to).await?;
+    let message = contact_message(&name, &phone);
+    let message_id = confirmed(client, &acks, &jid, message).await?;
+    Ok(Outcome::Sent(Delivery {
+        chat: chat_of(&jid),
+        message_id,
+        text: name,
+        mentions: Vec::new(),
+        kind: Kind::Contact,
+        file_name: None,
+        media: None,
+        reply_to: None,
+    }))
+}
+
+async fn list_groups(client: &Client) -> Result<Outcome, ActError> {
+    let groups = limited(REQUEST_LIMIT, async {
+        client.groups().list_participating().await.map_err(refused)
+    })
+    .await?;
+    let groups = groups
+        .into_iter()
+        .map(|group| GroupHead {
+            jid: group.id.to_non_ad().to_string(),
+            name: group.subject.filter(|name| !name.trim().is_empty()),
+        })
+        .collect();
+    Ok(Outcome::Groups(groups))
+}
+
+async fn group_info(client: &Client, jid: &str) -> Result<Outcome, ActError> {
+    let jid = parse_jid(jid)?;
+    let mut meta = limited(REQUEST_LIMIT, async {
+        client.groups().fetch_metadata(&jid).await.map_err(refused)
+    })
+    .await?;
+    client
+        .groups()
+        .resolve_participant_addresses(&mut meta)
+        .await;
+    let invite_link = if user_is_admin(client, &meta) {
+        timeout(REQUEST_LIMIT, client.groups().get_invite_link(&jid, false))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
+    let members = meta
+        .participants
+        .iter()
+        .map(|member| MemberFacts {
+            jid: member.jid.to_non_ad().to_string(),
+            number: member
+                .phone_number
+                .as_ref()
+                .filter(|phone| phone.is_pn())
+                .or_else(|| member.jid.is_pn().then_some(&member.jid))
+                .map(|phone| phone.user.to_string()),
+            admin: member.is_admin(),
+        })
+        .collect();
+    Ok(Outcome::Group(GroupFacts {
+        jid: meta.id.to_non_ad().to_string(),
+        name: meta.subject.filter(|name| !name.trim().is_empty()),
+        description: meta.description.filter(|text| !text.trim().is_empty()),
+        members,
+        only_admins_send: meta.is_announcement,
+        only_admins_edit: meta.is_locked,
+        approval_to_join: meta.membership_approval,
+        who_can_add: meta.member_add_mode.map(|mode| match mode {
+            MemberAddMode::AdminAdd => "only admins".to_owned(),
+            MemberAddMode::AllMemberAdd => "anyone".to_owned(),
+        }),
+        invite_link,
+    }))
+}
+
+fn user_is_admin(client: &Client, meta: &whatsapp_rust::GroupMetadata) -> bool {
+    let pn = client.pn();
+    let lid = client.lid();
+    meta.participants.iter().any(|member| {
+        member.is_admin()
+            && (pn.as_ref() == Some(&member.jid)
+                || lid.as_ref() == Some(&member.jid)
+                || member.phone_number.as_ref() == pn.as_ref())
+    })
+}
+
+async fn create_group(
+    client: &Client,
+    name: String,
+    members: Vec<String>,
+) -> Result<Outcome, ActError> {
+    let mut participants = Vec::with_capacity(members.len());
+    for member in &members {
+        participants.push(GroupParticipantOptions::from_phone(
+            person(client, member).await?,
+        ));
+    }
+    let options = GroupCreateOptions::builder()
+        .subject(name.clone())
+        .participants(participants)
+        .build();
+    let created = limited(REQUEST_LIMIT, async {
+        client.groups().create_group(options).await.map_err(refused)
+    })
+    .await?;
+    let jid = created.metadata.id.to_non_ad().to_string();
+    Ok(Outcome::Done(format!(
+        "Created the group {name}. Its jid is {jid}."
+    )))
+}
+
+async fn update_group(
+    client: &Client,
+    jid: String,
+    name: Option<String>,
+    description: Option<String>,
+    picture: Option<Vec<u8>>,
+) -> Result<Outcome, ActError> {
+    let jid = parse_jid(&jid)?;
+    if let Some(name) = name {
+        let subject = GroupSubject::new(name)
+            .map_err(|_| ActError::Say("That name is too long for a group.".to_owned()))?;
+        limited(REQUEST_LIMIT, async {
+            client
+                .groups()
+                .set_subject(&jid, subject)
+                .await
+                .map_err(refused)
+        })
+        .await?;
+    }
+    if let Some(description) = description {
+        let description = if description.is_empty() {
+            None
+        } else {
+            Some(
+                GroupDescription::new(description)
+                    .map_err(|_| ActError::Say("That description is too long.".to_owned()))?,
+            )
+        };
+        limited(REQUEST_LIMIT, async {
+            client
+                .groups()
+                .set_description(&jid, description, PreviousDescription::Resolve)
+                .await
+                .map_err(refused)
+        })
+        .await?;
+    }
+    if let Some(picture) = picture {
+        limited(REQUEST_LIMIT, async {
+            client
+                .groups()
+                .set_profile_picture(&jid, picture)
+                .await
+                .map_err(refused)
+        })
+        .await?;
+    }
+    Ok(Outcome::Done("Updated the group.".to_owned()))
+}
+
+async fn change_members(
+    client: &Client,
+    jid: String,
+    members: Vec<String>,
+    add: bool,
+) -> Result<Outcome, ActError> {
+    let jid = parse_jid(&jid)?;
+    let mut people = Vec::with_capacity(members.len());
+    for member in &members {
+        people.push(person(client, member).await?);
+    }
+    limited(REQUEST_LIMIT, async {
+        if add {
+            client
+                .groups()
+                .add_participants(&jid, &people)
+                .await
+                .map(|_| ())
+                .map_err(refused)
+        } else {
+            client
+                .groups()
+                .remove_participants(&jid, &people)
+                .await
+                .map(|_| ())
+                .map_err(refused)
+        }
+    })
+    .await?;
+    let message = if add {
+        "Added them to the group."
+    } else {
+        "Removed them from the group."
+    };
+    Ok(Outcome::Done(message.to_owned()))
+}
+
+async fn leave_group(client: &Client, jid: String) -> Result<Outcome, ActError> {
+    let jid = parse_jid(&jid)?;
+    limited(REQUEST_LIMIT, async {
+        client.groups().leave(&jid).await.map_err(refused)
+    })
+    .await?;
+    Ok(Outcome::Done("Left the group.".to_owned()))
+}
+
+async fn profile(client: &Client) -> Result<Outcome, ActError> {
+    let name = {
+        let name = client.push_name();
+        (!name.trim().is_empty()).then_some(name)
+    };
+    let Some(own) = client.pn() else {
+        return Ok(Outcome::Profile(ProfileFacts {
+            name,
+            about: None,
+            picture_url: None,
+        }));
+    };
+    let about = timeout(
+        REQUEST_LIMIT,
+        client.contacts().get_user_info(std::slice::from_ref(&own)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|info| info.get(&own).and_then(|info| info.status.clone()))
+    .filter(|text| !text.trim().is_empty());
+    let picture_url = timeout(
+        REQUEST_LIMIT,
+        client.pictures().lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own),
+            ProfilePictureType::Full,
+        )),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(whatsapp_rust::ProfilePictureLookup::into_found)
+    .map(|picture| picture.url);
+    Ok(Outcome::Profile(ProfileFacts {
+        name,
+        about,
+        picture_url,
+    }))
+}
+
+async fn set_status(client: &Client, text: String) -> Result<Outcome, ActError> {
+    limited(REQUEST_LIMIT, async {
+        client
+            .profile()
+            .set_text_status(&text, None, TextStatusExpiry::Never)
+            .await
+            .map_err(refused)
+    })
+    .await?;
+    Ok(Outcome::Done("Updated the about text.".to_owned()))
+}
+
+fn parse_jid(raw: &str) -> Result<Jid, ActError> {
+    raw.parse()
+        .map_err(|_| ActError::Say("That isn't a phone number or a group jid.".to_owned()))
+}

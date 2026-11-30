@@ -10,7 +10,10 @@ use tokio::{
     sync::{mpsc, watch},
     time::timeout,
 };
-use whatsapp_core::device::{self, HistoryRequest};
+use whatsapp_core::{
+    device::{self, HistoryRequest},
+    send::Acks,
+};
 use whatsapp_rust::{
     PresencePolicy,
     pair_code::PairCodeOptions,
@@ -34,7 +37,7 @@ const STOP_LIMIT: Duration = Duration::from_secs(15);
 const FIRST_RESTART: Duration = Duration::from_secs(5);
 const MAX_RESTART: Duration = Duration::from_mins(10);
 
-const WATCHED: [EventKind; 14] = [
+const WATCHED: [EventKind; 15] = [
     EventKind::PairingQrCode,
     EventKind::PairingCode,
     EventKind::PairingCodeRefresh,
@@ -49,6 +52,7 @@ const WATCHED: [EventKind; 14] = [
     EventKind::TemporaryBan,
     EventKind::ClientOutdated,
     EventKind::ConnectFailure,
+    EventKind::ServerAck,
 ];
 
 /// Where the link stands. Cheap to clone; the MCP server reads it on each call.
@@ -185,10 +189,12 @@ pub async fn spawn_bot(
     history: HistoryRequest,
     phone: Option<String>,
     inbox: &Inbox,
+    acks: &Acks,
 ) -> anyhow::Result<Running> {
     let (sender, events) = mpsc::unbounded_channel();
     let inbox = inbox.clone();
     let watching = inbox.clone();
+    let acks = acks.clone();
     let mut builder = Bot::builder()
         .with_backend(database.store(DEVICE_ID))
         .with_device_props(device::device_props(capture::DEVICE_NAME, history))
@@ -196,7 +202,13 @@ pub async fn spawn_bot(
         .on_event_for(&WATCHED, move |event, client| {
             let sender = sender.clone();
             let inbox = watching.clone();
+            let acks = acks.clone();
             async move {
+                if let Event::ServerAck(ack) = event.as_ref()
+                    && ack.class.as_deref() == Some("message")
+                {
+                    acks.settle(&ack.id, ack.error.clone());
+                }
                 if let Some(notice) = notice_of(&event, &client) {
                     if matches!(notice, Notice::Connected(_)) {
                         if let Some(number) = number_of(&client) {
@@ -255,6 +267,7 @@ impl Session {
         status: watch::Sender<LinkState>,
         inbox: Inbox,
         clients: watch::Sender<Option<Arc<Client>>>,
+        acks: Acks,
     ) -> anyhow::Result<Self> {
         let registration = db::registration(&database).await?;
         let initial = if registration.linked {
@@ -277,6 +290,7 @@ impl Session {
                 registration,
                 running,
                 clients,
+                acks,
             )
             .await;
         });
@@ -304,6 +318,7 @@ async fn run(
     registration: db::Registration,
     inbox: Inbox,
     clients: watch::Sender<Option<Arc<Client>>>,
+    acks: Acks,
 ) {
     if !registration.linked {
         let _ = stop.wait_for(|stop| *stop).await;
@@ -331,6 +346,7 @@ async fn run(
             &mut number,
             &inbox,
             &clients,
+            &acks,
         )
         .await
         {
@@ -393,11 +409,12 @@ async fn drive_once(
     number: &mut Option<String>,
     inbox: &Inbox,
     clients: &watch::Sender<Option<Arc<Client>>>,
+    acks: &Acks,
 ) -> Drive {
     if *stop.borrow() {
         return Drive::Shutdown;
     }
-    let mut running = match spawn_bot(database, history, None, inbox).await {
+    let mut running = match spawn_bot(database, history, None, inbox, acks).await {
         Ok(running) => running,
         Err(error) => {
             return Drive::Ended {

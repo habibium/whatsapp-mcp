@@ -7,6 +7,12 @@ use whatsapp_core::device::HistoryRequest;
 #[derive(Debug, Parser)]
 #[command(name = "whatsapp-mcp", version, about)]
 pub struct Cli {
+    /// Send without asking. Overrides `send` in the config for this process.
+    #[arg(long, global = true)]
+    pub allow_send: bool,
+    /// Permit destructive actions. They still ask the user to confirm.
+    #[arg(long, global = true)]
+    pub allow_destructive: bool,
     /// The command. Absent, this process is the stdio MCP server.
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -75,5 +81,32 @@ impl std::str::FromStr for HistoryArg {
             );
         }
         Ok(Self::Days(days))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Command};
+
+    #[test]
+    fn allow_flags_apply_to_the_bare_command_and_serve() {
+        let bare =
+            Cli::try_parse_from(["whatsapp-mcp", "--allow-send", "--allow-destructive"]).unwrap();
+        assert!(bare.allow_send);
+        assert!(bare.allow_destructive);
+        assert!(bare.command.is_none());
+
+        let serve = Cli::try_parse_from([
+            "whatsapp-mcp",
+            "serve",
+            "--allow-send",
+            "--allow-destructive",
+        ])
+        .unwrap();
+        assert!(serve.allow_send);
+        assert!(serve.allow_destructive);
+        assert!(matches!(serve.command, Some(Command::Serve)));
     }
 }

@@ -45,7 +45,7 @@ pub fn listen(
 
 /// Copies this process's stdin to the holder's socket and the socket to stdout.
 ///
-/// Bytes only. A server request, when sending learns to ask the user, passes through unchanged.
+/// Bytes only. A confirmation the server asks for passes through unchanged.
 pub async fn relay(paths: &Paths) -> anyhow::Result<()> {
     #[cfg(unix)]
     let stream = connect_unix(&paths.socket())

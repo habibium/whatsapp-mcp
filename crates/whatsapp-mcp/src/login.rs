@@ -70,7 +70,15 @@ pub async fn run(
         println!("Connecting to WhatsApp.");
     }
     let inbox = Inbox::start(&database, history, registration.number.as_deref());
-    let mut running = match client::spawn_bot(&database, history, phone.clone(), &inbox).await {
+    let mut running = match client::spawn_bot(
+        &database,
+        history,
+        phone.clone(),
+        &inbox,
+        &whatsapp_core::send::Acks::default(),
+    )
+    .await
+    {
         Ok(running) => running,
         Err(error) => {
             inbox.shutdown().await;

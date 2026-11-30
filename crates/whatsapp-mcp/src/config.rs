@@ -68,7 +68,7 @@ impl std::fmt::Display for HistoryDays {
     }
 }
 
-/// The settings in force. Phase 5 enforces sending; this phase only loads them.
+/// The settings in force.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// `confirm`, `allow`, or `off`.

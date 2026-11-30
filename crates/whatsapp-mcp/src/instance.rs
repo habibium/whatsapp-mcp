@@ -26,10 +26,15 @@ enum Mode {
 }
 
 /// The stdio MCP server AI apps launch. A second process relays to the one that got here first.
-pub async fn stdio(paths: Paths, config: Config) -> anyhow::Result<i32> {
+pub async fn stdio(paths: Paths, config: Config, overridden: bool) -> anyhow::Result<i32> {
     if let Some(lock) = lockfile::try_acquire(&paths.lock())? {
         hold(paths, config, lock, Mode::Stdio).await
     } else {
+        if overridden {
+            eprintln!(
+                "whatsapp-mcp is already running, so --allow-send and --allow-destructive do not apply. The running process's settings do."
+            );
+        }
         tracing::info!("relaying stdio to the running instance");
         socket::relay(&paths).await?;
         Ok(0)
@@ -62,13 +67,15 @@ async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> a
     let (status_tx, status_rx) = watch::channel(LinkState::NotLinked);
     let (client_tx, client_rx) = watch::channel(None::<Arc<Client>>);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let acks = whatsapp_core::send::Acks::default();
     let session = client::Session::start(
         database,
         paths.clone(),
         history,
         status_tx,
-        inbox,
+        inbox.clone(),
         client_tx,
+        acks.clone(),
     )
     .await?;
     let sessions = Sessions::new();
@@ -77,7 +84,14 @@ async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> a
         Arc::new(config),
         paths.root().to_path_buf(),
         store,
-        client_rx,
+        client_rx.clone(),
+        mcp::Sending {
+            inbox,
+            sender: Arc::new(crate::wa::Live::new(client_rx, acks)),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            gap: crate::gate::Gap::Random,
+            config_path: paths.config(),
+        },
     );
     let listener = socket::listen(&paths, server.clone(), Arc::clone(&sessions), shutdown_rx)?;
     match mode {

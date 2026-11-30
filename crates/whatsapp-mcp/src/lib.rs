@@ -1,12 +1,17 @@
+#![recursion_limit = "256"]
 //! Link your own WhatsApp and serve it to AI apps on this computer.
 //!
 //! One process holds the WhatsApp connection. Later processes relay their stdio to it.
 
+mod act;
+mod audio;
 mod capture;
 mod cli;
 mod client;
 mod config;
 mod db;
+mod fetch;
+mod gate;
 mod instance;
 mod lockfile;
 mod logging;
@@ -22,6 +27,10 @@ mod state;
 mod status;
 mod store;
 mod tools;
+mod wa;
+
+#[cfg(test)]
+mod confirm_tests;
 
 use anyhow::Context as _;
 use clap::Parser as _;
@@ -45,7 +54,14 @@ pub fn run() -> i32 {
 fn execute() -> anyhow::Result<i32> {
     let cli = cli::Cli::parse();
     let mut paths = paths::Paths::from_env()?;
-    let config = config::Config::load(&paths.config())?;
+    let mut config = config::Config::load(&paths.config())?;
+    if cli.allow_send {
+        config.send = config::SendMode::Allow;
+    }
+    if cli.allow_destructive {
+        config.destructive = true;
+    }
+    let overridden = cli.allow_send || cli.allow_destructive;
     paths.prepare()?;
     logging::init(&paths)?;
     if matches!(cli.command, Some(cli::Command::Config)) {
@@ -56,16 +72,17 @@ fn execute() -> anyhow::Result<i32> {
         .enable_all()
         .build()
         .context("couldn't start the runtime")?;
-    runtime.block_on(dispatch(cli, paths, config))
+    runtime.block_on(dispatch(cli, paths, config, overridden))
 }
 
 async fn dispatch(
     cli: cli::Cli,
     paths: paths::Paths,
     config: config::Config,
+    overridden: bool,
 ) -> anyhow::Result<i32> {
     match cli.command {
-        None => instance::stdio(paths, config).await,
+        None => instance::stdio(paths, config, overridden).await,
         Some(cli::Command::Serve) => instance::serve(paths, config).await,
         Some(cli::Command::Login {
             pair_code,
