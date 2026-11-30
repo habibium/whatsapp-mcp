@@ -1,0 +1,534 @@
+//! One WhatsApp client: connect, reconnect, and remember why it stopped.
+//!
+//! An unregistered store never builds a client, so `get_status` and the tests stay off the network.
+//! The library reconnects a dropped socket itself. This restarts the whole client only when that
+//! task ends, and it does not restart after the phone removes the device.
+
+use std::{sync::Arc, time::Duration};
+
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use whatsapp_core::device::{self, HistoryRequest};
+use whatsapp_rust::{
+    PresencePolicy,
+    pair_code::PairCodeOptions,
+    prelude::{Bot, BotHandle, Client, Event, EventKind},
+    wacore::types::events::ConnectFailureReason,
+};
+use whatsapp_rust_sqlite_storage::SqliteDatabase;
+
+use crate::{
+    db::{self, DEVICE_ID},
+    history,
+    paths::Paths,
+    state::{self, Snapshot},
+};
+
+/// What a tool says, and what `get_status` puts in `message`, before a device is linked.
+pub const UNLINKED_MESSAGE: &str = "Run `whatsapp-mcp login` in a terminal to link WhatsApp";
+
+/// How long a graceful stop may take before the client is aborted.
+const STOP_LIMIT: Duration = Duration::from_secs(15);
+const FIRST_RESTART: Duration = Duration::from_secs(5);
+const MAX_RESTART: Duration = Duration::from_mins(10);
+
+const WATCHED: [EventKind; 14] = [
+    EventKind::PairingQrCode,
+    EventKind::PairingCode,
+    EventKind::PairingCodeRefresh,
+    EventKind::PairingCodeError,
+    EventKind::PairingQrCodesExhausted,
+    EventKind::PairSuccess,
+    EventKind::PairError,
+    EventKind::Connected,
+    EventKind::Disconnected,
+    EventKind::LoggedOut,
+    EventKind::StreamReplaced,
+    EventKind::TemporaryBan,
+    EventKind::ClientOutdated,
+    EventKind::ConnectFailure,
+];
+
+/// Where the link stands. Cheap to clone; the MCP server reads it on each call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    /// No paired device is stored.
+    NotLinked,
+    /// A paired device is opening its socket.
+    Connecting {
+        /// The linked number, once the store has it.
+        number: Option<String>,
+    },
+    /// The socket is up.
+    Connected {
+        /// The linked number, once the client has reported it.
+        number: Option<String>,
+    },
+    /// The phone removed this device.
+    LoggedOut,
+    /// The client stopped and will not reconnect on its own.
+    Stopped {
+        /// Whether a device row is still paired.
+        linked: bool,
+        /// The linked number, when there is one.
+        number: Option<String>,
+        /// Why it stopped.
+        reason: String,
+    },
+}
+
+impl LinkState {
+    /// A device is paired and has not been removed by the phone.
+    #[must_use]
+    pub const fn linked(&self) -> bool {
+        match self {
+            Self::NotLinked | Self::LoggedOut => false,
+            Self::Connecting { .. } | Self::Connected { .. } => true,
+            Self::Stopped { linked, .. } => *linked,
+        }
+    }
+
+    /// The socket to WhatsApp is up.
+    #[must_use]
+    pub const fn connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    /// The linked number, when we know it.
+    #[must_use]
+    pub fn number(&self) -> Option<&str> {
+        match self {
+            Self::Connecting { number }
+            | Self::Connected { number }
+            | Self::Stopped { number, .. } => number.as_deref(),
+            Self::NotLinked | Self::LoggedOut => None,
+        }
+    }
+
+    /// One line for a person or a tool.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotLinked | Self::LoggedOut => UNLINKED_MESSAGE.to_owned(),
+            Self::Connecting { .. } => "Connecting to WhatsApp.".to_owned(),
+            Self::Connected { .. } => "WhatsApp is connected.".to_owned(),
+            Self::Stopped { reason, .. } => reason.clone(),
+        }
+    }
+}
+
+/// A cloneable view of [`LinkState`] for the MCP server.
+#[derive(Clone, Debug)]
+pub struct Handle {
+    status: watch::Receiver<LinkState>,
+}
+
+impl Handle {
+    /// Wraps the watch the session publishes on.
+    pub const fn new(status: watch::Receiver<LinkState>) -> Self {
+        Self { status }
+    }
+
+    /// The state as of this call.
+    #[must_use]
+    pub fn now(&self) -> LinkState {
+        self.status.borrow().clone()
+    }
+}
+
+/// A running client and the notices its event handler forwards.
+pub struct Running {
+    /// The background client. Dropping it aborts the session.
+    pub handle: BotHandle,
+    /// Pairing and connection notices, in order.
+    pub events: mpsc::UnboundedReceiver<Notice>,
+}
+
+/// Something the login command or the long-running session has to act on.
+#[derive(Debug)]
+pub enum Notice {
+    /// A QR payload to render. Not logged.
+    Qr(String),
+    /// An 8-character pairing code. Not logged.
+    PairCode(String),
+    /// The server asked for a new pairing code.
+    RefreshCode,
+    /// Pairing was rejected.
+    PairFailed,
+    /// The QR codes ran out before a scan.
+    QrExhausted,
+    /// The phone accepted the link. The string is the number.
+    Paired(String),
+    /// The socket is up. The number is present once the client knows it.
+    Connected(Option<String>),
+    /// The socket dropped. The library reconnects this on its own.
+    Disconnected,
+    /// The phone removed the device, or the server refused it as logged out.
+    LoggedOut,
+    /// Another connection replaced this one.
+    Replaced,
+    /// A temporary ban, and how long the server said it lasts.
+    Banned(Duration),
+    /// This build can no longer speak the protocol.
+    Outdated,
+    /// The server refused the connection and it should not be retried.
+    Refused(String),
+    /// A refusal the library will retry (503 or 500).
+    Retrying,
+}
+
+/// Builds a client on `database` and starts it. `phone` asks for a pairing code as well as a QR.
+pub async fn spawn_bot(
+    database: &SqliteDatabase,
+    history: HistoryRequest,
+    phone: Option<String>,
+) -> anyhow::Result<Running> {
+    let (sender, events) = mpsc::unbounded_channel();
+    let mut builder = Bot::builder()
+        .with_backend(database.store(DEVICE_ID))
+        .with_device_props(device::device_props(history::DEVICE_NAME, history))
+        .with_presence_policy(PresencePolicy::Manual)
+        .on_event_for(&WATCHED, move |event, client| {
+            let sender = sender.clone();
+            async move {
+                if let Some(notice) = notice_of(&event, &client) {
+                    let _ = sender.send(notice);
+                }
+            }
+        });
+    builder = history::install(builder);
+    if let Some(phone) = phone {
+        builder = builder.with_pair_code(PairCodeOptions {
+            phone_number: phone,
+            ..PairCodeOptions::default()
+        });
+    }
+    let bot = builder.build().await?;
+    Ok(Running {
+        handle: bot.spawn(),
+        events,
+    })
+}
+
+/// Flushes the client and waits for it to let go of the store.
+pub async fn stop_bot(handle: BotHandle) {
+    let client = handle.client();
+    let released = client.store_release();
+    drop(client);
+    match timeout(STOP_LIMIT, handle.shutdown()).await {
+        Ok(report) if report.shutdown.device.is_err() => {
+            tracing::warn!("WhatsApp device state didn't flush on stop");
+        }
+        Ok(_) => {}
+        Err(_) => tracing::warn!("WhatsApp client didn't stop in time"),
+    }
+    if timeout(STOP_LIMIT, released.wait()).await.is_err() {
+        tracing::warn!("WhatsApp store didn't release in time");
+    }
+}
+
+/// The long-running client. `shutdown` stops it and waits.
+pub struct Session {
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Session {
+    /// Reads the store, publishes the first state, and starts reconnecting if a device is paired.
+    pub async fn start(
+        database: SqliteDatabase,
+        paths: Paths,
+        history: HistoryRequest,
+        status: watch::Sender<LinkState>,
+    ) -> anyhow::Result<Self> {
+        let registration = db::registration(&database).await?;
+        let initial = if registration.linked {
+            LinkState::Connecting {
+                number: registration.number.clone(),
+            }
+        } else {
+            LinkState::NotLinked
+        };
+        publish(&status, &paths, initial);
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            run(database, paths, history, status, stop_rx, registration).await;
+        });
+        Ok(Self { stop, task })
+    }
+
+    /// Stops the client and waits for the task to finish.
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
+    }
+}
+
+async fn run(
+    database: SqliteDatabase,
+    paths: Paths,
+    history: HistoryRequest,
+    status: watch::Sender<LinkState>,
+    mut stop: watch::Receiver<bool>,
+    registration: db::Registration,
+) {
+    if !registration.linked {
+        let _ = stop.wait_for(|stop| *stop).await;
+        return;
+    }
+    let mut number = registration.number;
+    let mut delay = FIRST_RESTART;
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        publish(
+            &status,
+            &paths,
+            LinkState::Connecting {
+                number: number.clone(),
+            },
+        );
+        match drive_once(&database, history, &status, &paths, &mut stop, &mut number).await {
+            Drive::Shutdown => return,
+            Drive::LoggedOut => {
+                publish(&status, &paths, LinkState::LoggedOut);
+                if let Err(error) = db::forget(&database).await {
+                    tracing::warn!("couldn't remove the logged-out device: {error:#}");
+                }
+                return;
+            }
+            Drive::Stopped(reason) => {
+                publish(
+                    &status,
+                    &paths,
+                    LinkState::Stopped {
+                        linked: true,
+                        number,
+                        reason,
+                    },
+                );
+                return;
+            }
+            Drive::Ended { reason, connected } => {
+                tracing::warn!("WhatsApp client ended: {reason}");
+                delay = if connected {
+                    FIRST_RESTART
+                } else {
+                    (delay * 2).min(MAX_RESTART)
+                };
+                if pause(&mut stop, delay).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+enum Drive {
+    Shutdown,
+    LoggedOut,
+    Stopped(String),
+    Ended { reason: String, connected: bool },
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "stop_bot shuts the client down; dropping it here would abort that first"
+)]
+async fn drive_once(
+    database: &SqliteDatabase,
+    history: HistoryRequest,
+    status: &watch::Sender<LinkState>,
+    paths: &Paths,
+    stop: &mut watch::Receiver<bool>,
+    number: &mut Option<String>,
+) -> Drive {
+    if *stop.borrow() {
+        return Drive::Shutdown;
+    }
+    let mut running = match spawn_bot(database, history, None).await {
+        Ok(running) => running,
+        Err(error) => {
+            return Drive::Ended {
+                reason: error.to_string(),
+                connected: false,
+            };
+        }
+    };
+    let mut connected = false;
+    let outcome = loop {
+        if *stop.borrow() {
+            break Drive::Shutdown;
+        }
+        tokio::select! {
+            result = stop.wait_for(|stop| *stop) => {
+                let _ = result;
+                break Drive::Shutdown;
+            }
+            notice = running.events.recv() => {
+                let Some(notice) = notice else {
+                    break Drive::Ended {
+                        reason: "the WhatsApp client stopped sending events".to_owned(),
+                        connected,
+                    };
+                };
+                if let Some(drive) = apply_notice(notice, status, paths, number, &mut connected) {
+                    break drive;
+                }
+            }
+            ended = &mut running.handle => {
+                let _ = ended;
+                break Drive::Ended {
+                    reason: "the WhatsApp client stopped".to_owned(),
+                    connected,
+                };
+            }
+        }
+    };
+    let Running { handle, events } = running;
+    drop(events);
+    stop_bot(handle).await;
+    outcome
+}
+
+fn apply_notice(
+    notice: Notice,
+    status: &watch::Sender<LinkState>,
+    paths: &Paths,
+    number: &mut Option<String>,
+    connected: &mut bool,
+) -> Option<Drive> {
+    match notice {
+        Notice::Connected(reported) => {
+            if let Some(reported) = reported {
+                *number = Some(reported);
+            }
+            *connected = true;
+            tracing::info!("WhatsApp is connected");
+            publish(
+                status,
+                paths,
+                LinkState::Connected {
+                    number: number.clone(),
+                },
+            );
+            None
+        }
+        Notice::Disconnected | Notice::Retrying | Notice::Replaced => {
+            *connected = false;
+            publish(
+                status,
+                paths,
+                LinkState::Connecting {
+                    number: number.clone(),
+                },
+            );
+            None
+        }
+        Notice::Paired(paired) => {
+            *number = Some(paired);
+            None
+        }
+        Notice::LoggedOut | Notice::Qr(_) | Notice::QrExhausted | Notice::PairFailed => {
+            Some(Drive::LoggedOut)
+        }
+        Notice::Banned(expire) => Some(Drive::Stopped(ban_reason(expire))),
+        Notice::Outdated => Some(Drive::Stopped(
+            "this WhatsApp client is out of date".to_owned(),
+        )),
+        Notice::Refused(reason) => Some(Drive::Stopped(reason)),
+        Notice::PairCode(_) | Notice::RefreshCode => None,
+    }
+}
+
+fn ban_reason(expire: Duration) -> String {
+    let minutes = expire.as_secs().div_ceil(60);
+    format!("WhatsApp temporarily banned this account for about {minutes} minutes")
+}
+
+/// Sleeps `delay`, or returns early when `stop` is set. `true` means stop.
+async fn pause(stop: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *stop.borrow() {
+        return true;
+    }
+    tokio::select! {
+        result = stop.wait_for(|stop| *stop) => {
+            let _ = result;
+            true
+        }
+        () = tokio::time::sleep(delay) => false,
+    }
+}
+
+fn publish(status: &watch::Sender<LinkState>, paths: &Paths, state: LinkState) {
+    let snapshot = Snapshot {
+        linked: state.linked(),
+        connected: state.connected(),
+        number: state.number().map(str::to_owned),
+        detail: state.message(),
+    };
+    let _ = status.send(state);
+    if let Err(error) = state::write(paths, &snapshot) {
+        tracing::warn!("couldn't record the connection state: {error}");
+    }
+}
+
+fn notice_of(event: &Event, client: &Arc<Client>) -> Option<Notice> {
+    Some(match event {
+        Event::PairingQrCode(qr) => Notice::Qr(qr.code.clone()),
+        Event::PairingCode(code) => Notice::PairCode(code.code.clone()),
+        Event::PairingCodeRefresh(_) => Notice::RefreshCode,
+        Event::PairingCodeError(_) | Event::PairError(_) => Notice::PairFailed,
+        Event::PairingQrCodesExhausted(_) => Notice::QrExhausted,
+        Event::PairSuccess(paired) => Notice::Paired(paired.id.user.to_string()),
+        Event::Connected(_) => {
+            let number = number_of(client);
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                if let Err(error) = client.presence().set_unavailable().await {
+                    tracing::debug!("couldn't mark the account unavailable: {error}");
+                }
+            });
+            Notice::Connected(number)
+        }
+        Event::Disconnected(_) => Notice::Disconnected,
+        Event::LoggedOut(_) => Notice::LoggedOut,
+        Event::StreamReplaced(_) => Notice::Replaced,
+        Event::TemporaryBan(ban) => Notice::Banned(ban.expire),
+        Event::ClientOutdated(_) => Notice::Outdated,
+        Event::ConnectFailure(failure) => connect_failure(failure.reason),
+        _ => return None,
+    })
+}
+
+fn connect_failure(reason: ConnectFailureReason) -> Notice {
+    if reason.is_logged_out() {
+        Notice::LoggedOut
+    } else if reason.should_reconnect() {
+        Notice::Retrying
+    } else {
+        Notice::Refused(refusal(reason))
+    }
+}
+
+fn refusal(reason: ConnectFailureReason) -> String {
+    match reason {
+        ConnectFailureReason::Generic => "WhatsApp refused the connection".to_owned(),
+        ConnectFailureReason::TempBanned => "WhatsApp temporarily banned this account".to_owned(),
+        ConnectFailureReason::ClientOutdated | ConnectFailureReason::ClientUnknown => {
+            "this WhatsApp client is out of date".to_owned()
+        }
+        ConnectFailureReason::BadUserAgent => "WhatsApp rejected this client".to_owned(),
+        ConnectFailureReason::Unknown(code) => {
+            format!("WhatsApp refused the connection (code {code})")
+        }
+        other => format!("WhatsApp refused the connection ({other:?})"),
+    }
+}
+
+fn number_of(client: &Client) -> Option<String> {
+    client.pn().map(|jid| jid.user.to_string())
+}

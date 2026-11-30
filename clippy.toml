@@ -1,2 +1,2 @@
 # Proper names the docs use, on top of clippy's defaults
-doc-valid-idents = ["WhatsApp", "WebAuthn", ".."]
+doc-valid-idents = ["WhatsApp", "WebAuthn", "MCP", "QR", "SQLite", "JSON", ".."]

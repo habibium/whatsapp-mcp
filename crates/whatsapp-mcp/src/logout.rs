@@ -1,0 +1,163 @@
+//! Unlink the device, when WhatsApp can be reached, and delete the local database.
+
+use std::{
+    io::{IsTerminal as _, Write as _},
+    time::Duration,
+};
+
+use tokio::time::timeout;
+use whatsapp_core::device::HistoryRequest;
+use whatsapp_rust::prelude::{DeregistrationOutcome, DeregistrationSkipReason};
+use whatsapp_rust_sqlite_storage::SqliteDatabase;
+
+use crate::{
+    client::{self, Notice, Running},
+    config::Config,
+    lockfile,
+    paths::Paths,
+    state,
+};
+
+const CONNECT_LIMIT: Duration = Duration::from_secs(20);
+
+enum Unlink {
+    Confirmed,
+    AlreadyGone,
+    Unreachable,
+}
+
+/// Asks, then unlinks and deletes `whatsapp.db`. Declining deletes nothing.
+pub async fn run(paths: Paths, config: Config, yes: bool) -> anyhow::Result<i32> {
+    if !confirmed(yes)? {
+        println!("Left WhatsApp linked.");
+        return Ok(0);
+    }
+    let Some(lock) = lockfile::try_acquire(&paths.lock())? else {
+        eprintln!("{}", crate::BUSY);
+        return Ok(1);
+    };
+    let _lock = lock;
+    if !paths.database().exists() {
+        println!("Nothing was linked.");
+        let _ = state::remove(&paths);
+        remove_socket(&paths);
+        return Ok(0);
+    }
+    let database = crate::db::open(&paths).await?;
+    let registration = crate::db::registration(&database).await?;
+    if registration.linked {
+        match tell_whatsapp(&database, config.history_days.request()).await {
+            Unlink::Confirmed => println!("Removed the device from WhatsApp."),
+            Unlink::AlreadyGone => println!("WhatsApp had already removed this device."),
+            Unlink::Unreachable => println!(
+                "Couldn't reach WhatsApp to unlink the device. Remove it under Linked devices on the phone."
+            ),
+        }
+    } else {
+        println!("Nothing was linked.");
+    }
+    drop(database);
+    crate::db::delete_files(&paths)?;
+    let _ = state::remove(&paths);
+    remove_socket(&paths);
+    println!("Deleted {}.", paths.database().display());
+    Ok(0)
+}
+
+fn confirmed(yes: bool) -> anyhow::Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("pass --yes to unlink without a prompt");
+    }
+    eprint!("Unlink this device from WhatsApp and delete the local database? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Unlink {
+    let mut running = match client::spawn_bot(database, history, None).await {
+        Ok(running) => running,
+        Err(error) => {
+            tracing::warn!("couldn't start a client to unlink: {error:#}");
+            return Unlink::Unreachable;
+        }
+    };
+    let online = timeout(CONNECT_LIMIT, wait_online(&mut running)).await;
+    match online {
+        Ok(Online::Gone) => {
+            client::stop_bot(running.handle).await;
+            Unlink::AlreadyGone
+        }
+        Ok(Online::Connected) => finish_logout(running).await,
+        Err(_) => {
+            client::stop_bot(running.handle).await;
+            Unlink::Unreachable
+        }
+    }
+}
+
+enum Online {
+    Connected,
+    Gone,
+}
+
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "the receive stays pending until select chooses a branch"
+)]
+async fn wait_online(running: &mut Running) -> Online {
+    loop {
+        tokio::select! {
+            notice = running.events.recv() => {
+                match notice {
+                    Some(Notice::Connected(_)) => return Online::Connected,
+                    Some(Notice::LoggedOut | Notice::Qr(_) | Notice::QrExhausted | Notice::PairFailed) => {
+                        return Online::Gone;
+                    }
+                    Some(_) => {}
+                    None => return Online::Gone,
+                }
+            }
+            ended = &mut running.handle => {
+                let _ = ended;
+                return Online::Gone;
+            }
+        }
+    }
+}
+
+async fn finish_logout(running: Running) -> Unlink {
+    let client = running.handle.client();
+    let released = client.store_release();
+    let report = timeout(Duration::from_secs(15), client.logout()).await;
+    drop(client);
+    let _ = timeout(Duration::from_secs(15), running.handle.shutdown()).await;
+    let _ = timeout(Duration::from_secs(15), released.wait()).await;
+    match report {
+        Ok(report) => match report.deregistration {
+            DeregistrationOutcome::Confirmed => Unlink::Confirmed,
+            DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::MissingIdentity {
+                ..
+            }) => Unlink::AlreadyGone,
+            _ => Unlink::Unreachable,
+        },
+        Err(_) => Unlink::Unreachable,
+    }
+}
+
+fn remove_socket(paths: &Paths) {
+    #[cfg(unix)]
+    {
+        // The lock is held, so this file is not a live listener.
+        let _ = std::fs::remove_file(paths.socket());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+    }
+}

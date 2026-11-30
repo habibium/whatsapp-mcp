@@ -1,0 +1,79 @@
+//! Command line. No subcommand is the stdio MCP server.
+
+use clap::{Parser, Subcommand};
+use whatsapp_core::device::HistoryRequest;
+
+/// Link your own WhatsApp and serve it to AI apps on this computer.
+#[derive(Debug, Parser)]
+#[command(name = "whatsapp-mcp", version, about)]
+pub struct Cli {
+    /// The command. Absent, this process is the stdio MCP server.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// A subcommand.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Link WhatsApp by scanning a QR code, or with an 8-character pairing code.
+    Login {
+        /// Phone number, with its country code, to show a pairing code for.
+        #[arg(long, value_name = "PHONE")]
+        pair_code: Option<String>,
+        /// How far back to ask the phone for history. Defaults to the config.
+        #[arg(long, value_name = "N|all")]
+        history_days: Option<HistoryArg>,
+    },
+    /// Show whether WhatsApp is linked, and the settings in force.
+    Status,
+    /// Unlink this device from WhatsApp and delete the local database.
+    Logout {
+        /// Unlink without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run until stopped, with no stdio session, and print how to background it.
+    Serve,
+    /// Print the config file's path and the settings in force.
+    Config,
+}
+
+/// The `--history-days` argument: a number of days, or `all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryArg {
+    /// This many days.
+    Days(u32),
+    /// As far back as the phone will send.
+    All,
+}
+
+impl HistoryArg {
+    /// The request passed to device properties.
+    #[must_use]
+    pub const fn request(self) -> HistoryRequest {
+        match self {
+            Self::Days(days) => HistoryRequest::Days(days),
+            Self::All => HistoryRequest::All,
+        }
+    }
+}
+
+impl std::str::FromStr for HistoryArg {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "all" {
+            return Ok(Self::All);
+        }
+        let days: u32 = text
+            .parse()
+            .map_err(|_| "expected a number of days or `all`".to_owned())?;
+        if days > 3650 {
+            return Err(
+                "history can't be more than 3650 days; use `all` for as far back as the phone will send"
+                    .to_owned(),
+            );
+        }
+        Ok(Self::Days(days))
+    }
+}
