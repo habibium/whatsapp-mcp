@@ -9,20 +9,33 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 use crate::paths::{self, Paths};
 
 /// Opens the log file and installs the process-wide subscriber.
-pub fn init(paths: &Paths) -> anyhow::Result<()> {
+///
+/// During `login`, the terminal shows this crate's own messages and errors. The log file still
+/// receives library warnings, so a progress line is not split by them.
+pub fn init(paths: &Paths, login: bool) -> anyhow::Result<()> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(paths.log())?;
     paths::owner_only(&paths.log())?;
     // `try_init` also installs the `log` bridge, which is how whatsapp-rust's records arrive.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter());
-    let file_layer = fmt::layer().with_ansi(false).with_writer(Mutex::new(file));
-    let stderr = std::io::stdout()
-        .is_terminal()
-        .then(|| fmt::layer().with_ansi(true).with_writer(std::io::stderr));
+    let file_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter());
+    let file_layer = fmt::layer()
+        .with_ansi(false)
+        .with_writer(Mutex::new(file))
+        .with_filter(file_filter);
+    let stderr = std::io::stdout().is_terminal().then(|| {
+        let filter = if login {
+            EnvFilter::try_new("whatsapp_mcp=info").unwrap_or_else(|_| default_filter())
+        } else {
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter())
+        };
+        fmt::layer()
+            .with_ansi(true)
+            .with_writer(std::io::stderr)
+            .with_filter(filter)
+    });
     tracing_subscriber::registry()
-        .with(filter)
         .with(file_layer)
         .with(stderr)
         .try_init()

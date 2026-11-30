@@ -68,7 +68,8 @@ fn execute() -> anyhow::Result<i32> {
     }
     let overridden = cli.send.is_some() || cli.allow_send || cli.allow_destructive;
     paths.prepare()?;
-    logging::init(&paths)?;
+    let login = matches!(cli.command, Some(cli::Command::Login { .. }));
+    logging::init(&paths, login)?;
     if matches!(cli.command, Some(cli::Command::Config)) {
         config::show(&paths, &config);
         return Ok(0);
