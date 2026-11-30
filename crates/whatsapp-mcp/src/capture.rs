@@ -42,15 +42,20 @@ pub struct Inbox {
     inner: Arc<Inner>,
 }
 
+struct NamedTask {
+    name: &'static str,
+    handle: JoinHandle<()>,
+}
+
 struct Inner {
     store: Store,
     changes: mpsc::UnboundedSender<Change>,
     imports: Arc<Notify>,
     stop: watch::Sender<bool>,
     own: Arc<RwLock<String>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<NamedTask>>,
     /// Presence, the group list and the contact replay. Each one holds a client.
-    live: Mutex<Vec<JoinHandle<()>>>,
+    live: Mutex<Vec<NamedTask>>,
 }
 
 impl Inbox {
@@ -73,15 +78,21 @@ impl Inbox {
         });
         let inbox = Self { inner };
         let tasks = vec![
-            tokio::spawn(write(store.clone(), incoming, stopped.clone())),
-            tokio::spawn(import(
-                store.clone(),
-                history,
-                own,
-                imports,
-                stopped.clone(),
-            )),
-            tokio::spawn(sweep(store, stopped)),
+            named(
+                "writer",
+                tokio::spawn(write(store.clone(), incoming, stopped.clone())),
+            ),
+            named(
+                "importer",
+                tokio::spawn(import(
+                    store.clone(),
+                    history,
+                    own,
+                    imports,
+                    stopped.clone(),
+                )),
+            ),
+            named("sweep", tokio::spawn(sweep(store, stopped))),
         ];
         *inbox.tasks().lock().unwrap_or_else(PoisonError::into_inner) = tasks;
         inbox
@@ -156,11 +167,14 @@ impl Inbox {
 
     /// Marks the account unavailable. The task is dropped when the client stops.
     pub fn mark_unavailable(&self, client: Arc<Client>) {
-        self.track(tokio::spawn(async move {
-            if let Err(error) = client.presence().set_unavailable().await {
-                tracing::debug!("couldn't mark the account unavailable: {error}");
-            }
-        }));
+        self.track(
+            "presence",
+            tokio::spawn(async move {
+                if let Err(error) = client.presence().set_unavailable().await {
+                    tracing::debug!("couldn't mark the account unavailable: {error}");
+                }
+            }),
+        );
     }
 
     /// Group names, and one replay of the address book if this device has never finished one.
@@ -169,9 +183,12 @@ impl Inbox {
     /// shutdown so it cannot keep the client, and the store, alive.
     pub fn on_connected(&self, client: Arc<Client>) {
         let inbox = self.clone();
-        self.track(tokio::spawn(async move {
-            catch_up(inbox, client).await;
-        }));
+        self.track(
+            "catch-up",
+            tokio::spawn(async move {
+                catch_up(inbox, client).await;
+            }),
+        );
     }
 
     /// What is kept, including whether a history import is still running.
@@ -181,13 +198,19 @@ impl Inbox {
 
     /// Drops every task that holds a client. The store cannot release while one of them is alive.
     pub async fn abort_live(&self) {
-        let tasks =
-            std::mem::take(&mut *self.live().lock().unwrap_or_else(PoisonError::into_inner));
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
+        loop {
+            let tasks =
+                std::mem::take(&mut *self.live().lock().unwrap_or_else(PoisonError::into_inner));
+            if tasks.is_empty() {
+                break;
+            }
+            log_running("client tasks still running", &tasks);
+            for task in &tasks {
+                task.handle.abort();
+            }
+            for task in tasks {
+                let _ = task.handle.await;
+            }
         }
     }
 
@@ -196,31 +219,58 @@ impl Inbox {
         let _ = self.inner.stop.send(true);
         let tasks =
             std::mem::take(&mut *self.tasks().lock().unwrap_or_else(PoisonError::into_inner));
+        log_running("database tasks still running", &tasks);
         for task in tasks {
-            let _ = task.await;
+            let _ = task.handle.await;
         }
     }
 
     /// Stops the client-holding tasks and the database tasks. A second call does nothing.
     pub async fn shutdown(&self) {
+        // Signal first, so a task in its backoff drops the client before the abort.
+        let _ = self.inner.stop.send(true);
         self.abort_live().await;
         self.stop_workers().await;
     }
 
-    fn tasks(&self) -> &Mutex<Vec<JoinHandle<()>>> {
+    fn tasks(&self) -> &Mutex<Vec<NamedTask>> {
         &self.inner.tasks
     }
 
-    fn live(&self) -> &Mutex<Vec<JoinHandle<()>>> {
+    fn live(&self) -> &Mutex<Vec<NamedTask>> {
         &self.inner.live
     }
 
-    fn track(&self, task: JoinHandle<()>) {
+    fn track(&self, name: &'static str, task: JoinHandle<()>) {
+        if stopping(self) {
+            task.abort();
+        }
         self.live()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(task);
+            .push(NamedTask { name, handle: task });
     }
+}
+
+const fn named(name: &'static str, handle: JoinHandle<()>) -> NamedTask {
+    NamedTask { name, handle }
+}
+
+fn log_running(step: &str, tasks: &[NamedTask]) {
+    if !crate::logging::debug_shutdown() {
+        return;
+    }
+    let running: Vec<&str> = tasks
+        .iter()
+        .filter(|task| !task.handle.is_finished())
+        .map(|task| task.name)
+        .collect();
+    let listed = if running.is_empty() {
+        "none".to_owned()
+    } else {
+        running.join(", ")
+    };
+    tracing::info!("shutdown: {step}: {listed}");
 }
 
 /// Lists groups and replays the address book once the client can actually send.

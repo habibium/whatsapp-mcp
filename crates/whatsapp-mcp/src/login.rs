@@ -110,7 +110,13 @@ pub async fn run(
     drop(events);
     // Drop the client-holding tasks and the database writers before the store is asked to release.
     inbox.shutdown().await;
-    client::stop_bot(handle).await;
+    client::stop_bot(
+        handle,
+        &database,
+        &paths.database(),
+        client::AfterStop::Exit,
+    )
+    .await;
     match step {
         Step::Import(AfterLink::Finished(messages)) => {
             println!("History import finished: {messages} messages.");

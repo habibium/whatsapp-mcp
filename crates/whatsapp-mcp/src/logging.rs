@@ -46,3 +46,8 @@ pub fn init(paths: &Paths, login: bool) -> anyhow::Result<()> {
 fn default_filter() -> EnvFilter {
     EnvFilter::try_new("warn,whatsapp_mcp=info").unwrap_or_else(|_| EnvFilter::new("warn"))
 }
+
+/// `WHATSAPP_MCP_DEBUG_SHUTDOWN=1` logs, while stopping, who still holds the client.
+pub fn debug_shutdown() -> bool {
+    std::env::var_os("WHATSAPP_MCP_DEBUG_SHUTDOWN").is_some_and(|value| value == "1")
+}

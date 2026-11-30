@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
+use diesel::{RunQueryDsl as _, sql_query};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness as _, embed_migrations};
 use whatsapp_rust::wacore::store::error::{Result as StoreResult, StoreError};
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig};
@@ -65,6 +66,29 @@ pub async fn forget(database: &SqliteDatabase) -> anyhow::Result<()> {
     }
 }
 
+/// Makes committed writes durable, then returns.
+///
+/// The store commits in WAL mode with `synchronous = NORMAL`, so a commit reaches the WAL
+/// without an fsync. A `PASSIVE` checkpoint copies what it can without waiting on a reader,
+/// and `sync_all` on the database and the WAL pushes those pages out. A `FULL` or `TRUNCATE`
+/// checkpoint can sit for the pool's busy timeout inside a blocking thread, and dropping
+/// that wait does not cancel it.
+pub async fn sync_writes(database: &SqliteDatabase, path: &Path) -> anyhow::Result<()> {
+    database
+        .shared()
+        .run(|connection| {
+            sql_query("PRAGMA wal_checkpoint(PASSIVE)")
+                .execute(connection)
+                .map_err(|error| StoreError::Database(Box::new(error)))?;
+            Ok(())
+        })
+        .await?;
+    let [database_file, wal, _] = sidecars(path);
+    sync_file(&database_file)?;
+    sync_file(&wal)?;
+    Ok(())
+}
+
 /// Deletes the database and its WAL sidecars. A missing file is fine.
 pub fn delete_files(paths: &Paths) -> anyhow::Result<()> {
     let mut failures = Vec::new();
@@ -99,6 +123,14 @@ fn sqlite_config() -> SqliteDatabaseConfig {
     .with_mmap_size(256 * 1024 * 1024)
 }
 
+fn sync_file(path: &Path) -> anyhow::Result<()> {
+    match std::fs::File::open(path) {
+        Ok(file) => file.sync_all().map_err(Into::into),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn restrict(path: &Path) {
     for file in sidecars(path) {
         let _ = paths::owner_only(&file);
@@ -119,7 +151,7 @@ fn sidecars(database: &Path) -> [PathBuf; 3] {
 
 #[cfg(test)]
 mod tests {
-    use diesel::{prelude::RunQueryDsl as _, sql_query, sql_types::Text};
+    use diesel::{sql_query, sql_types::Text};
 
     use super::*;
 
@@ -161,6 +193,24 @@ mod tests {
             versions.len() > 1,
             "the store's migrations should be in the same file: {versions:?}"
         );
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[tokio::test]
+    async fn sync_writes_checkpoints_a_fresh_database() {
+        let root = std::env::temp_dir().join(format!(
+            "whatsapp-mcp-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut paths = Paths::resolve(Some(root), None).unwrap();
+        paths.prepare().unwrap();
+        let database = open(&paths).await.unwrap();
+        sync_writes(&database, &paths.database()).await.unwrap();
+        drop(database);
         let _ = std::fs::remove_dir_all(paths.root());
     }
 }

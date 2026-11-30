@@ -2,6 +2,7 @@
 
 use std::{
     io::{IsTerminal as _, Write as _},
+    path::Path,
     time::Duration,
 };
 
@@ -47,7 +48,7 @@ pub async fn run(paths: Paths, config: Config, yes: bool) -> anyhow::Result<i32>
     let database = crate::db::open(&paths).await?;
     let registration = crate::db::registration(&database).await?;
     if registration.linked {
-        match tell_whatsapp(&database, config.history_days.request()).await {
+        match tell_whatsapp(&database, &paths.database(), config.history_days.request()).await {
             Unlink::Confirmed => println!("Removed the device from WhatsApp."),
             Unlink::AlreadyGone => println!("WhatsApp had already removed this device."),
             Unlink::Unreachable => println!(
@@ -80,7 +81,11 @@ fn confirmed(yes: bool) -> anyhow::Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Unlink {
+async fn tell_whatsapp(
+    database: &SqliteDatabase,
+    database_path: &Path,
+    history: HistoryRequest,
+) -> Unlink {
     let inbox = Inbox::start(database, history, None);
     let mut running = match client::spawn_bot(
         database,
@@ -103,12 +108,24 @@ async fn tell_whatsapp(database: &SqliteDatabase, history: HistoryRequest) -> Un
     inbox.shutdown().await;
     match online {
         Ok(Online::Gone) => {
-            client::stop_bot(running.handle).await;
+            client::stop_bot(
+                running.handle,
+                database,
+                database_path,
+                client::AfterStop::Exit,
+            )
+            .await;
             Unlink::AlreadyGone
         }
-        Ok(Online::Connected) => finish_logout(running).await,
+        Ok(Online::Connected) => finish_logout(running, database, database_path).await,
         Err(_) => {
-            client::stop_bot(running.handle).await;
+            client::stop_bot(
+                running.handle,
+                database,
+                database_path,
+                client::AfterStop::Exit,
+            )
+            .await;
             Unlink::Unreachable
         }
     }
@@ -144,13 +161,21 @@ async fn wait_online(running: &mut Running) -> Online {
     }
 }
 
-async fn finish_logout(running: Running) -> Unlink {
+async fn finish_logout(
+    running: Running,
+    database: &SqliteDatabase,
+    database_path: &Path,
+) -> Unlink {
     let client = running.handle.client();
-    let released = client.store_release();
     let report = timeout(Duration::from_secs(15), client.logout()).await;
     drop(client);
-    let _ = timeout(Duration::from_secs(15), running.handle.shutdown()).await;
-    let _ = timeout(Duration::from_secs(15), released.wait()).await;
+    client::stop_bot(
+        running.handle,
+        database,
+        database_path,
+        client::AfterStop::Exit,
+    )
+    .await;
     match report {
         Ok(report) => match report.deregistration {
             DeregistrationOutcome::Confirmed => Unlink::Confirmed,

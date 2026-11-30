@@ -4,7 +4,11 @@
 //! The library reconnects a dropped socket itself. This restarts the whole client only when that
 //! task ends, and it does not restart after the phone removes the device.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
 
 use tokio::{
     sync::{mpsc, watch},
@@ -16,8 +20,10 @@ use whatsapp_core::{
 };
 use whatsapp_rust::{
     PresencePolicy,
+    client::MemoryReport,
     pair_code::PairCodeOptions,
     prelude::{Bot, BotHandle, Client, Event, EventKind},
+    store::persistence_manager::PersistenceManager,
     wacore::types::events::ConnectFailureReason,
 };
 use whatsapp_rust_sqlite_storage::SqliteDatabase;
@@ -32,8 +38,18 @@ use crate::{
 /// What a tool says, and what `get_status` puts in `message`, before a device is linked.
 pub const UNLINKED_MESSAGE: &str = "Run `whatsapp-mcp login` in a terminal to link WhatsApp";
 
-/// How long a graceful stop may take before the client is aborted.
+/// How long a restart may wait for the library to drop the store.
 const STOP_LIMIT: Duration = Duration::from_secs(15);
+/// A process exit stays inside this, including the flush and the disconnect.
+const EXIT_BUDGET: Duration = Duration::from_secs(3);
+/// A flush that is about to be repeated by disconnect. Kept short so a stuck lock
+/// cannot spend the whole exit budget before `shutdown` runs.
+const FLUSH_LIMIT: Duration = Duration::from_millis(500);
+/// How long an exiting process waits for a library task to drop the store.
+///
+/// A task that is going to let go does so on its next poll. One parked in a
+/// history sync or an app-state wait will not, and that wait flushes nothing.
+const EXIT_RELEASE: Duration = Duration::from_millis(500);
 /// How long a tool waits while a linked device is still opening its socket.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
 const FIRST_RESTART: Duration = Duration::from_secs(5);
@@ -284,20 +300,225 @@ pub async fn spawn_bot(
     })
 }
 
-/// Flushes the client and waits for it to let go of the store.
-pub async fn stop_bot(handle: BotHandle) {
+/// What happens to this store once the client has stopped.
+#[derive(Clone, Copy)]
+pub enum AfterStop {
+    /// The process is exiting. Library tasks may still hold the store lease.
+    Exit,
+    /// Another client will open this store, so wait until the lease drops.
+    Restart,
+}
+
+/// Flushes what this client owes the database, then stops it.
+///
+/// `Client::shutdown` writes the device, the signal cache and message secrets, closes the
+/// socket, and returns while detached library tasks can still own a client clone. The store
+/// lease waits for every one of those clones. It records ownership, and a committed write is
+/// already in the WAL once the flushes and the WAL sync have finished. On
+/// [`AfterStop::Exit`] the process leaves those tasks behind. A task that has not started its
+/// write is dropped with the runtime and SQLite rolls that transaction back. A write already
+/// running on the blocking pool finishes before the process exits. The next connect redelivers
+/// what never committed. On [`AfterStop::Restart`] the lease is waited out, so the next client
+/// does not share the store with one those tasks have not dropped.
+pub async fn stop_bot(
+    handle: BotHandle,
+    database: &SqliteDatabase,
+    database_path: &Path,
+    after: AfterStop,
+) {
     let client = handle.client();
     let released = client.store_release();
+    let weak_client = Arc::downgrade(&client);
+    let weak_store = Arc::downgrade(&client.persistence_manager());
+    let started = Instant::now();
+    log_holders("before flush", &weak_client, &weak_store);
+    flush_client(&client, flush_limit(after, started)).await;
+    log_holders("after flush", &weak_client, &weak_store);
     drop(client);
-    match timeout(STOP_LIMIT, handle.shutdown()).await {
+    log_holders("before shutdown", &weak_client, &weak_store);
+    match timeout(shutdown_limit(after, started), handle.shutdown()).await {
         Ok(report) if report.shutdown.device.is_err() => {
             tracing::warn!("WhatsApp device state didn't flush on stop");
         }
         Ok(_) => {}
         Err(_) => tracing::warn!("WhatsApp client didn't stop in time"),
     }
-    if timeout(STOP_LIMIT, released.wait()).await.is_err() {
-        tracing::warn!("WhatsApp store didn't release in time");
+    log_holders("after shutdown", &weak_client, &weak_store);
+    if let Err(error) = crate::db::sync_writes(database, database_path).await {
+        tracing::warn!("WhatsApp database didn't sync on stop: {error:#}");
+    }
+    log_holders("after sync", &weak_client, &weak_store);
+    let lease_limit = release_limit(after, started);
+    if timeout(lease_limit, released.wait()).await.is_ok() {
+        log_holders("store released", &weak_client, &weak_store);
+        return;
+    }
+    match after {
+        AfterStop::Exit => explain_holders(&weak_client, &weak_store).await,
+        AfterStop::Restart => tracing::warn!("WhatsApp store didn't release in time"),
+    }
+}
+
+fn flush_limit(after: AfterStop, started: Instant) -> Duration {
+    match after {
+        AfterStop::Exit => exit_left(started).min(FLUSH_LIMIT),
+        AfterStop::Restart => FLUSH_LIMIT,
+    }
+}
+
+fn shutdown_limit(after: AfterStop, started: Instant) -> Duration {
+    match after {
+        // Disconnect flushes message secrets after it closes the socket, so it keeps whatever
+        // budget the earlier flushes left. The lease wait uses only what remains.
+        AfterStop::Exit => exit_left(started),
+        AfterStop::Restart => STOP_LIMIT,
+    }
+}
+
+fn release_limit(after: AfterStop, started: Instant) -> Duration {
+    match after {
+        AfterStop::Exit => exit_left(started).min(EXIT_RELEASE),
+        AfterStop::Restart => STOP_LIMIT,
+    }
+}
+
+fn exit_left(started: Instant) -> Duration {
+    EXIT_BUDGET.saturating_sub(started.elapsed())
+}
+
+async fn flush_client(client: &Client, limit: Duration) {
+    if limit.is_zero() {
+        return;
+    }
+    match timeout(limit, client.flush_pending_signal_state()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("WhatsApp signal state didn't flush on stop: {error}"),
+        Err(_) => note("signal flush still running, leaving it to disconnect"),
+    }
+    match timeout(limit, client.persistence_manager().flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("WhatsApp device state didn't flush on stop: {error}"),
+        Err(_) => note("device flush still running, leaving it to disconnect"),
+    }
+}
+
+fn log_holders(step: &str, client: &Weak<Client>, store: &Weak<PersistenceManager>) {
+    if !crate::logging::debug_shutdown() {
+        return;
+    }
+    tracing::info!(
+        "shutdown: {step}: client arcs {}, store arcs {}",
+        client.strong_count(),
+        store.strong_count(),
+    );
+}
+
+fn note(message: &str) {
+    if crate::logging::debug_shutdown() {
+        tracing::info!("shutdown: {message}");
+    }
+}
+
+async fn explain_holders(client: &Weak<Client>, store: &Weak<PersistenceManager>) {
+    if !crate::logging::debug_shutdown() {
+        return;
+    }
+    let clients = client.strong_count();
+    let stores = store.strong_count();
+    if clients == 0 && stores == 0 {
+        tracing::info!(
+            "shutdown: store lease still held after the client and its persistence manager were dropped (a detached backend lease, such as sender-key cleanup or storage maintenance)"
+        );
+        return;
+    }
+    let Some(held) = client.upgrade() else {
+        tracing::info!(
+            "shutdown: store lease still held with {clients} client arcs and {stores} store arcs"
+        );
+        return;
+    };
+    let report = timeout(Duration::from_millis(200), held.memory_report()).await;
+    drop(held);
+    if let Ok(report) = report {
+        tracing::info!(
+            "shutdown: store lease still held with {clients} client arcs and {stores} store arcs ({}); library tasks keep a client clone until they return, and shutdown does not join them",
+            activity(&report)
+        );
+    } else {
+        tracing::info!(
+            "shutdown: store lease still held with {clients} client arcs and {stores} store arcs; the memory report didn't return"
+        );
+    }
+}
+
+fn activity(report: &MemoryReport) -> String {
+    let mut parts = Vec::new();
+    count(&mut parts, "chat_lanes", report.chat_lanes);
+    count(&mut parts, "chat_lane_backlog", report.chat_lane_backlog);
+    count(
+        &mut parts,
+        "response_waiters",
+        report.response_waiters as u64,
+    );
+    count(&mut parts, "node_waiters", report.node_waiters as u64);
+    count(
+        &mut parts,
+        "sent_node_waiters",
+        report.sent_node_waiters as u64,
+    );
+    count(
+        &mut parts,
+        "app_state_syncing",
+        report.app_state_syncing as u64,
+    );
+    count(
+        &mut parts,
+        "app_state_recovery_requests",
+        report.app_state_recovery_requests as u64,
+    );
+    count(
+        &mut parts,
+        "app_state_key_requests",
+        report.app_state_key_requests as u64,
+    );
+    count(
+        &mut parts,
+        "history_sync_tasks",
+        report.history_sync_tasks.entries,
+    );
+    count(&mut parts, "media_reuploads", report.media_reuploads as u64);
+    count(
+        &mut parts,
+        "pending_lid_refreshes",
+        report.pending_lid_refreshes as u64,
+    );
+    count(&mut parts, "pending_retries", report.pending_retries as u64);
+    count(
+        &mut parts,
+        "pending_device_sync",
+        report.pending_device_sync as u64,
+    );
+    count(
+        &mut parts,
+        "group_metadata_inflight",
+        report.group_metadata_inflight,
+    );
+    count(&mut parts, "ensure_inflight", report.ensure_inflight);
+    count(
+        &mut parts,
+        "msg_secret_buffer",
+        report.msg_secret_buffer as u64,
+    );
+    if parts.is_empty() {
+        "no in-flight client work is registered".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn count(parts: &mut Vec<String>, name: &str, value: u64) {
+    if value > 0 {
+        parts.push(format!("{name}={value}"));
     }
 }
 
@@ -507,14 +728,21 @@ async fn drive_once(
     let Running { handle, events } = running;
     drop(events);
     let _ = clients.send(None);
-    // Tasks spawned for this client hold it, and the store stays taken until they drop it.
-    // The capture tasks take the same write lock a history hook needs in order to finish.
-    if *stop.borrow() {
+    // Host tasks that cloned this client are finished before the store is asked to release.
+    // The writer takes the same lock a history hook needs in order to finish, so a real stop
+    // waits for it. Library tasks can keep a clone after shutdown; leaving the process does
+    // not wait for them, and a restart does, so the next client has the store to itself.
+    let after = if *stop.borrow() {
         inbox.shutdown().await;
+        AfterStop::Exit
     } else {
         inbox.abort_live().await;
-    }
-    stop_bot(handle).await;
+        match outcome {
+            Drive::Ended { .. } => AfterStop::Restart,
+            Drive::Shutdown | Drive::LoggedOut | Drive::Stopped(_) => AfterStop::Exit,
+        }
+    };
+    stop_bot(handle, database, &paths.database(), after).await;
     outcome
 }
 
