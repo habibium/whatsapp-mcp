@@ -45,11 +45,9 @@ SELECT
     m.edited AS edited,
     m.reactions AS reactions,
     (m.media IS NOT NULL) AS openable,
-    c.name AS chat_name,
-    COALESCE(k.address_book_name, k.first_name, k.push_name, k.business_name, m.sender_push_name) AS sender_name
+    c.name AS chat_name
 FROM messages m
-LEFT JOIN chats c ON c.jid = m.chat_jid
-LEFT JOIN contacts k ON k.jid = m.sender_jid";
+LEFT JOIN chats c ON c.jid = m.chat_jid";
 
 const fn limit_default() -> u32 {
     20
@@ -363,8 +361,12 @@ pub struct ChatView {
     pub last_message_time: Option<String>,
     /// The latest message's text, when it was asked for.
     pub last_message: Option<String>,
-    /// Who sent the latest message.
+    /// Who sent the latest message, as WhatsApp addressed them.
     pub last_sender: Option<String>,
+    /// That sender's name, when a contact or a push name is known.
+    pub last_sender_name: Option<String>,
+    /// That sender's phone number, when one is known.
+    pub last_sender_phone_number: Option<String>,
     /// Whether the linked account sent the latest message.
     pub last_is_from_me: Option<bool>,
 }
@@ -882,22 +884,36 @@ pub async fn search_contacts(
     })
 }
 
+/// Whether a download can ask WhatsApp for the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaLink {
+    /// The socket is up.
+    Connected,
+    /// A linked device is still opening the socket.
+    Connecting,
+    /// Not connected, and not about to be.
+    Down,
+}
+
 /// Fetches a message's file and saves it under `media/` in the data directory.
 pub async fn download<F, Fut>(
     store: &Store,
     root: &Path,
     input: &DownloadQuery,
-    connected: bool,
+    link: MediaLink,
     fetch: F,
 ) -> Result<Opened, ToolError>
 where
     F: FnOnce(Download) -> Fut + Send,
     Fut: std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send,
 {
-    if !connected {
-        return Err(ToolError::new(
-            "WhatsApp isn't connected, so the file can't be fetched.",
-        ));
+    if link != MediaLink::Connected {
+        let message = if link == MediaLink::Connecting {
+            "WhatsApp is still connecting, so the file can't be fetched."
+        } else {
+            "WhatsApp isn't connected, so the file can't be fetched."
+        };
+        return Err(ToolError::new(message));
     }
     let message_id = input.message_id.clone();
     let chat_jid = input.chat_jid.clone();
@@ -1166,6 +1182,10 @@ struct ChatRow {
     last_message: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     last_sender: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_sender_number: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_sender_push: Option<String>,
     #[diesel(sql_type = Nullable<Integer>)]
     last_is_from_me: Option<i32>,
 }
@@ -1181,7 +1201,9 @@ where
 {
     let sql = format!(
         "SELECT c.jid AS jid, c.kind AS kind, c.name AS name, c.last_message_at AS last_message_at,
-                m.body AS last_message, m.sender_jid AS last_sender, m.from_me AS last_is_from_me
+                m.body AS last_message, m.sender_jid AS last_sender,
+                m.sender_number AS last_sender_number, m.sender_push_name AS last_sender_push,
+                m.from_me AS last_is_from_me
          FROM chats c
          LEFT JOIN messages m ON m.rowid = (
              SELECT rowid FROM messages
@@ -1193,21 +1215,36 @@ where
     let rows = bind(sql_query(sql))
         .load::<ChatRow>(connection)
         .map_err(store_err)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ChatView {
+    let mut names = HashMap::new();
+    let mut chats = Vec::with_capacity(rows.len());
+    for row in rows {
+        let last_sender = include_last_message.then_some(row.last_sender).flatten();
+        let person = match last_sender.as_deref() {
+            Some(jid) => person(
+                connection,
+                jid,
+                row.last_sender_number.as_deref(),
+                row.last_sender_push.as_deref(),
+                &mut names,
+            )?,
+            None => Person::default(),
+        };
+        chats.push(ChatView {
             jid: row.jid,
             kind: row.kind,
             name: row.name,
             last_message_time: row.last_message_at.and_then(rfc3339),
             last_message: include_last_message.then_some(row.last_message).flatten(),
-            last_sender: include_last_message.then_some(row.last_sender).flatten(),
+            last_sender,
+            last_sender_name: person.name,
+            last_sender_phone_number: person.phone,
             last_is_from_me: include_last_message
                 .then_some(row.last_is_from_me)
                 .flatten()
                 .map(|value| value != 0),
-        })
-        .collect())
+        });
+    }
+    Ok(chats)
 }
 
 #[derive(diesel::QueryableByName)]
@@ -1224,10 +1261,6 @@ struct MessageRow {
     sender_jid: String,
     #[diesel(sql_type = Nullable<Text>)]
     sender_number: Option<String>,
-    #[allow(
-        dead_code,
-        reason = "selected so the row matches the query; the view uses sender_name"
-    )]
     #[diesel(sql_type = Nullable<Text>)]
     sender_push_name: Option<String>,
     #[diesel(sql_type = BigInt)]
@@ -1250,8 +1283,6 @@ struct MessageRow {
     openable: i32,
     #[diesel(sql_type = Nullable<Text>)]
     chat_name: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    sender_name: Option<String>,
 }
 
 fn message_rows<'query, Q>(
@@ -1272,7 +1303,7 @@ fn around(
     row: &MessageRow,
     count: u32,
     before: bool,
-    names: &mut HashMap<String, Option<String>>,
+    names: &mut HashMap<String, Person>,
 ) -> Result<Vec<MessageView>, whatsapp_rust::wacore::store::error::StoreError> {
     if count == 0 {
         return Ok(Vec::new());
@@ -1305,12 +1336,12 @@ fn around(
 fn view(
     connection: &mut SqliteConnection,
     row: &MessageRow,
-    names: &mut HashMap<String, Option<String>>,
+    names: &mut HashMap<String, Person>,
 ) -> Result<MessageView, whatsapp_rust::wacore::store::error::StoreError> {
     let mention_jids = serde_json::from_str::<Vec<String>>(&row.mentions).unwrap_or_default();
     let mut mentions = Vec::with_capacity(mention_jids.len());
     for jid in mention_jids {
-        let name = lookup_name(connection, &jid, names)?;
+        let name = person(connection, &jid, None, None, names)?.name;
         mentions.push(Mention { jid, name });
     }
     let stored = serde_json::from_str::<Vec<Reaction>>(&row.reactions).unwrap_or_default();
@@ -1319,26 +1350,39 @@ fn view(
         if reaction.emoji.is_empty() {
             continue;
         }
-        let sender_name = if reaction.sender_jid.is_empty() {
-            None
+        let sender = if reaction.sender_jid.is_empty() {
+            Person::default()
         } else {
-            lookup_name(connection, &reaction.sender_jid, names)?
+            person(
+                connection,
+                &reaction.sender_jid,
+                reaction.sender_number.as_deref(),
+                None,
+                names,
+            )?
         };
         reactions.push(ReactionView {
             emoji: reaction.emoji,
             from_me: reaction.from_me,
             sender_jid: reaction.sender_jid,
-            sender_phone_number: reaction.sender_number,
-            sender_name,
+            sender_phone_number: reaction.sender_number.or(sender.phone),
+            sender_name: sender.name,
         });
     }
+    let sender = person(
+        connection,
+        &row.sender_jid,
+        row.sender_number.as_deref(),
+        row.sender_push_name.as_deref(),
+        names,
+    )?;
     Ok(MessageView {
         id: row.message_id.clone(),
         chat_jid: row.chat_jid.clone(),
         chat_name: row.chat_name.clone(),
         sender_jid: row.sender_jid.clone(),
-        sender_phone_number: row.sender_number.clone(),
-        sender_name: row.sender_name.clone(),
+        sender_phone_number: row.sender_number.clone().or(sender.phone),
+        sender_name: sender.name,
         from_me: row.from_me != 0,
         timestamp: rfc3339(row.sent_at).unwrap_or_default(),
         kind: row.kind.clone(),
@@ -1358,41 +1402,85 @@ struct NameRow {
     name: Option<String>,
 }
 
-fn lookup_name(
+#[derive(Clone, Default)]
+struct Person {
+    name: Option<String>,
+    phone: Option<String>,
+}
+
+/// A contact's name for this phone, then the message's push name, then nothing.
+///
+/// A LID is turned into a phone number through `lids` before the contacts table is read.
+fn person(
     connection: &mut SqliteConnection,
     jid: &str,
-    names: &mut HashMap<String, Option<String>>,
-) -> Result<Option<String>, whatsapp_rust::wacore::store::error::StoreError> {
-    if let Some(name) = names.get(jid) {
-        return Ok(name.clone());
+    phone_hint: Option<&str>,
+    push_name: Option<&str>,
+    names: &mut HashMap<String, Person>,
+) -> Result<Person, whatsapp_rust::wacore::store::error::StoreError> {
+    let key = phone_hint
+        .map(str::trim)
+        .filter(|phone| !phone.is_empty())
+        .map_or_else(|| jid.to_owned(), |phone| format!("{jid}|{phone}"));
+    if let Some(found) = names.get(&key) {
+        return Ok(found.clone());
     }
-    let phone = jid.split('@').next().unwrap_or(jid);
-    let found = sql_query(
+    let phone = phone_of(connection, jid, phone_hint)?;
+    let from_contact = contact_name(connection, phone.as_deref(), jid)?;
+    let push = push_name.map(str::trim).filter(|name| !name.is_empty());
+    let found = Person {
+        name: from_contact.or_else(|| push.map(str::to_owned)),
+        phone,
+    };
+    names.insert(key, found.clone());
+    Ok(found)
+}
+
+fn phone_of(
+    connection: &mut SqliteConnection,
+    jid: &str,
+    hint: Option<&str>,
+) -> Result<Option<String>, whatsapp_rust::wacore::store::error::StoreError> {
+    if let Some(phone) = hint.map(str::trim).filter(|phone| !phone.is_empty()) {
+        return Ok(Some(phone.to_owned()));
+    }
+    if let Some(lid) = jid.strip_suffix("@lid") {
+        return Ok(
+            sql_query("SELECT phone_number AS name FROM lids WHERE lid = ?")
+                .bind::<Text, _>(lid)
+                .get_result::<NameRow>(connection)
+                .optional()
+                .map_err(store_err)?
+                .and_then(|row| row.name),
+        );
+    }
+    Ok(jid.strip_suffix("@s.whatsapp.net").map(str::to_owned))
+}
+
+fn contact_name(
+    connection: &mut SqliteConnection,
+    phone: Option<&str>,
+    jid: &str,
+) -> Result<Option<String>, whatsapp_rust::wacore::store::error::StoreError> {
+    let Some(phone) = phone.filter(|phone| !phone.is_empty()) else {
+        return Ok(None);
+    };
+    let phone_jid = format!("{phone}@s.whatsapp.net");
+    Ok(sql_query(
         "SELECT COALESCE(address_book_name, first_name, push_name, business_name) AS name
          FROM contacts
-         WHERE jid = ? OR phone_number = ? OR lid = ?
-         ORDER BY address_book_name IS NULL, push_name IS NULL
+         WHERE phone_number = ? OR jid = ? OR jid = ?
+         ORDER BY phone_number IS NOT ?
          LIMIT 1",
     )
-    .bind::<Text, _>(jid)
     .bind::<Text, _>(phone)
+    .bind::<Text, _>(&phone_jid)
+    .bind::<Text, _>(jid)
     .bind::<Text, _>(phone)
     .get_result::<NameRow>(connection)
     .optional()
     .map_err(store_err)?
-    .and_then(|row| row.name);
-    let found = if found.is_some() {
-        found
-    } else {
-        sql_query("SELECT name FROM chats WHERE jid = ?")
-            .bind::<Text, _>(jid)
-            .get_result::<NameRow>(connection)
-            .optional()
-            .map_err(store_err)?
-            .and_then(|row| row.name)
-    };
-    names.insert(jid.to_owned(), found.clone());
-    Ok(found)
+    .and_then(|row| row.name))
 }
 
 struct Window {
@@ -1510,21 +1598,22 @@ fn like_contains(raw: &str) -> String {
     pattern
 }
 
+/// Splits on anything that isn't a letter or digit, the way the FTS5 unicode61 tokenizer does,
+/// then quotes every token so operators and punctuation in the query cannot change the search.
 fn fts_match(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .filter_map(|word| {
-            let token: String = word
-                .chars()
-                .filter(|character| character.is_alphanumeric())
-                .collect();
-            if token.is_empty() {
-                None
-            } else {
-                Some(format!("\"{token}\""))
-            }
-        })
-        .collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for character in raw.chars() {
+        if character.is_alphanumeric() {
+            current.push(character);
+        } else if !current.is_empty() {
+            tokens.push(format!("\"{current}\""));
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(format!("\"{current}\""));
+    }
     if tokens.is_empty() {
         None
     } else {
@@ -1953,7 +2042,7 @@ mod tests {
                 message_id: "PIC".to_owned(),
                 chat_jid: format!("{ADA}@s.whatsapp.net"),
             },
-            true,
+            MediaLink::Connected,
             |_download| async { Ok(b"jpeg".to_vec()) },
         )
         .await
@@ -1970,7 +2059,7 @@ mod tests {
                 message_id: "PIC".to_owned(),
                 chat_jid: format!("{ADA}@s.whatsapp.net"),
             },
-            true,
+            MediaLink::Connected,
             |_download| async { Err(FileGone::NotOnPhone.into()) },
         )
         .await
@@ -1984,11 +2073,186 @@ mod tests {
                 message_id: "PIC".to_owned(),
                 chat_jid: format!("{ADA}@s.whatsapp.net"),
             },
-            false,
+            MediaLink::Down,
             |_download| async { Ok(Vec::new()) },
         )
         .await
         .unwrap_err();
         assert!(offline.message.contains("isn't connected"));
+    }
+
+    #[test]
+    fn a_search_query_is_split_into_quoted_tokens() {
+        assert_eq!(
+            fts_match("sent-file-test").as_deref(),
+            Some(r#""sent" AND "file" AND "test""#)
+        );
+        assert_eq!(
+            fts_match("a.b@c").as_deref(),
+            Some(r#""a" AND "b" AND "c""#)
+        );
+        assert_eq!(fts_match("\"quoted\"").as_deref(), Some(r#""quoted""#));
+        assert_eq!(fts_match("NOT").as_deref(), Some(r#""NOT""#));
+        assert_eq!(fts_match("-x").as_deref(), Some(r#""x""#));
+        assert_eq!(fts_match("*"), None);
+    }
+
+    #[tokio::test]
+    async fn punctuation_in_a_query_still_finds_the_text() {
+        let held = held().await;
+        let mut record = ada_record("see a.b@c and a quoted NOT");
+        record.kind = Kind::Document;
+        record.file_name = Some("sent-file-test.txt".to_owned());
+        held.store
+            .apply(Change::Incoming(Incoming {
+                chat: Chat::Number(ADA.to_owned()),
+                lids: Vec::new(),
+                live: Live::Arrived {
+                    message_id: "FILE".to_owned(),
+                    from_me: false,
+                    sent_at: Utc::now(),
+                    expires_at: None,
+                    record,
+                },
+            }))
+            .await
+            .unwrap();
+        for query in ["sent-file-test", "a.b@c", "\"quoted\"", "NOT"] {
+            let found = search_messages(
+                &held.store,
+                &SearchMessages {
+                    query: query.to_owned(),
+                    limit: 20,
+                    page: 0,
+                    chat_jid: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(found.messages.len(), 1, "{query}");
+            assert_eq!(found.messages[0].message.id, "FILE");
+        }
+        let minus = search_messages(
+            &held.store,
+            &SearchMessages {
+                query: "-x".to_owned(),
+                limit: 20,
+                page: 0,
+                chat_jid: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(minus.messages.is_empty());
+        let star = search_messages(
+            &held.store,
+            &SearchMessages {
+                query: "*".to_owned(),
+                limit: 20,
+                page: 0,
+                chat_jid: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(star.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lid_sender_is_named_from_the_saved_contact() {
+        const LID: &str = "74427622514714";
+        let held = held().await;
+        let store = &held.store;
+        store
+            .apply(Change::Lid {
+                lid: LID.to_owned(),
+                phone: ADA.to_owned(),
+            })
+            .await
+            .unwrap();
+        let mut record = ada_record("hello from a lid");
+        record.sender_jid = format!("{LID}@lid");
+        record.sender_name = None;
+        record.mentions = vec![format!("{LID}@lid")];
+        store
+            .apply(Change::Incoming(Incoming {
+                chat: Chat::Group(GROUP.to_owned()),
+                lids: vec![(LID.to_owned(), ADA.to_owned())],
+                live: Live::Arrived {
+                    message_id: "LID1".to_owned(),
+                    from_me: false,
+                    sent_at: Utc::now(),
+                    expires_at: None,
+                    record,
+                },
+            }))
+            .await
+            .unwrap();
+        store
+            .apply(Change::Incoming(Incoming {
+                chat: Chat::Group(GROUP.to_owned()),
+                lids: Vec::new(),
+                live: Live::Reacted {
+                    message_id: "LID1".to_owned(),
+                    reaction: Reaction {
+                        sender_jid: format!("{LID}@lid"),
+                        sender_number: Some(ADA.to_owned()),
+                        from_me: false,
+                        emoji: "👍".to_owned(),
+                    },
+                },
+            }))
+            .await
+            .unwrap();
+
+        let listed = list_messages(
+            store,
+            &ListMessages {
+                chat_jid: Some(GROUP.to_owned()),
+                query: Some("hello from a lid".to_owned()),
+                ..ListMessages::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.messages.len(), 1);
+        let message = &listed.messages[0].message;
+        assert_eq!(message.sender_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(message.sender_phone_number.as_deref(), Some(ADA));
+        assert_eq!(message.mentions[0].name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(
+            message.reactions[0].sender_name.as_deref(),
+            Some("Ada Lovelace")
+        );
+
+        let chat = get_chat(
+            store,
+            &GetChat {
+                chat_jid: GROUP.to_owned(),
+                include_last_message: true,
+            },
+        )
+        .await
+        .unwrap()
+        .chat
+        .unwrap();
+        let lid_jid = format!("{LID}@lid");
+        assert_eq!(chat.last_sender.as_deref(), Some(lid_jid.as_str()));
+        assert_eq!(chat.last_sender_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(chat.last_sender_phone_number.as_deref(), Some(ADA));
+
+        let connecting = download(
+            store,
+            held.dir.paths().root(),
+            &DownloadQuery {
+                message_id: "PIC".to_owned(),
+                chat_jid: format!("{ADA}@s.whatsapp.net"),
+            },
+            MediaLink::Connecting,
+            |_download| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(connecting.message.contains("still connecting"));
     }
 }

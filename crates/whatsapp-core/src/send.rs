@@ -110,6 +110,9 @@ pub enum SendFailure {
     /// The message a reaction names is no longer kept.
     #[error("The message it reacts to is no longer kept, so it wasn't sent")]
     TargetGone,
+    /// A device is linked and the socket is still opening.
+    #[error("WhatsApp is still connecting")]
+    Connecting,
     /// Anything else, with nothing more to say.
     #[error("This message couldn't be sent")]
     Failed,
@@ -119,7 +122,7 @@ impl SendFailure {
     /// Whether another try could work, and can't repeat a message that went out.
     #[must_use]
     pub const fn can_retry(&self) -> bool {
-        matches!(self, Self::Offline | Self::Unreachable)
+        matches!(self, Self::Offline | Self::Unreachable | Self::Connecting)
     }
 
     /// The refusal for a send the account can't take on: paused, stopped, or not linked.
@@ -128,6 +131,7 @@ impl SendFailure {
         match self {
             Self::Paused => "WhatsApp is paused",
             Self::Stopped => "WhatsApp has stopped; reconnect it on the WhatsApp page",
+            Self::Connecting => "WhatsApp is still connecting",
             _ => "WhatsApp isn't linked",
         }
     }

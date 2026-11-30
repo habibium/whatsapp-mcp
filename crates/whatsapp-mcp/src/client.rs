@@ -34,6 +34,8 @@ pub const UNLINKED_MESSAGE: &str = "Run `whatsapp-mcp login` in a terminal to li
 
 /// How long a graceful stop may take before the client is aborted.
 const STOP_LIMIT: Duration = Duration::from_secs(15);
+/// How long a tool waits while a linked device is still opening its socket.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(15);
 const FIRST_RESTART: Duration = Duration::from_secs(5);
 const MAX_RESTART: Duration = Duration::from_mins(10);
 
@@ -139,6 +141,53 @@ impl Handle {
     #[must_use]
     pub fn now(&self) -> LinkState {
         self.status.borrow().clone()
+    }
+
+    /// Waits until the socket is up, or until a linked device has had [`CONNECT_WAIT`] to open it.
+    pub async fn wait_connected(&self) -> LinkWait {
+        wait_for_link(&self.status, CONNECT_WAIT).await
+    }
+}
+
+/// Whether a tool that needs the socket should go ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkWait {
+    /// The socket is up.
+    Ready,
+    /// A linked device was still opening the socket when the wait ended.
+    StillConnecting,
+    /// Logged out, stopped, or not linked. Waiting will not help.
+    Unavailable,
+}
+
+/// Waits up to `limit` while the state is [`LinkState::Connecting`].
+pub async fn wait_for_link(status: &watch::Receiver<LinkState>, limit: Duration) -> LinkWait {
+    let mut status = status.clone();
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let state = status.borrow().clone();
+        match state {
+            LinkState::Connected { .. } => return LinkWait::Ready,
+            LinkState::Connecting { .. } => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return LinkWait::StillConnecting;
+                }
+                match tokio::time::timeout(remaining, status.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return LinkWait::Unavailable,
+                    Err(_) => {
+                        let state = status.borrow().clone();
+                        return match state {
+                            LinkState::Connected { .. } => LinkWait::Ready,
+                            LinkState::Connecting { .. } => LinkWait::StillConnecting,
+                            _ => LinkWait::Unavailable,
+                        };
+                    }
+                }
+            }
+            _ => return LinkWait::Unavailable,
+        }
     }
 }
 
@@ -597,4 +646,46 @@ fn refusal(reason: ConnectFailureReason) -> String {
 
 fn number_of(client: &Client) -> Option<String> {
     client.pn().map(|jid| jid.user.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_tool_waits_while_whatsapp_is_connecting() {
+        let (sender, status) = watch::channel(LinkState::Connecting { number: None });
+        let waiting =
+            tokio::spawn(async move { wait_for_link(&status, Duration::from_secs(2)).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        sender.send(LinkState::Connected { number: None }).unwrap();
+        assert_eq!(waiting.await.unwrap(), LinkWait::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_tool_stops_waiting_when_the_socket_stays_down() {
+        let (_sender, status) = watch::channel(LinkState::Connecting { number: None });
+        let started = tokio::time::Instant::now();
+        let waited = wait_for_link(&status, Duration::from_millis(80)).await;
+        assert_eq!(waited, LinkWait::StillConnecting);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_logged_out_client_is_not_waited_on() {
+        let (_sender, stopped) = watch::channel(LinkState::Stopped {
+            linked: true,
+            number: None,
+            reason: "stopped".to_owned(),
+        });
+        assert_eq!(
+            wait_for_link(&stopped, Duration::from_secs(15)).await,
+            LinkWait::Unavailable
+        );
+        let (_sender, logged_out) = watch::channel(LinkState::LoggedOut);
+        assert_eq!(
+            wait_for_link(&logged_out, Duration::from_secs(15)).await,
+            LinkWait::Unavailable
+        );
+    }
 }

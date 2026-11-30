@@ -1455,6 +1455,9 @@ fn explain(error: &SendFailure) -> String {
             "WhatsApp isn't connected. Wait until get_status says connected, then try again."
                 .to_owned()
         }
+        SendFailure::Connecting => {
+            "WhatsApp is still connecting. Try again in a few seconds.".to_owned()
+        }
         SendFailure::NotLinked => {
             "WhatsApp isn't linked. Run `whatsapp-mcp login` in a terminal.".to_owned()
         }

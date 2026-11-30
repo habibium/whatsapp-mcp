@@ -65,6 +65,7 @@ async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> a
     let inbox = Inbox::start(&database, history, registration.number.as_deref());
     let store = Store::new(&database);
     let (status_tx, status_rx) = watch::channel(LinkState::NotLinked);
+    let status_for_send = status_rx.clone();
     let (client_tx, client_rx) = watch::channel(None::<Arc<Client>>);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let acks = whatsapp_core::send::Acks::default();
@@ -87,7 +88,7 @@ async fn hold(paths: Paths, config: Config, lock: InstanceLock, mode: Mode) -> a
         client_rx.clone(),
         mcp::Sending {
             inbox,
-            sender: Arc::new(crate::wa::Live::new(client_rx, acks)),
+            sender: Arc::new(crate::wa::Live::new(client_rx, status_for_send, acks)),
             lock: Arc::new(tokio::sync::Mutex::new(())),
             gap: crate::gate::Gap::Random,
             config_path: paths.config(),

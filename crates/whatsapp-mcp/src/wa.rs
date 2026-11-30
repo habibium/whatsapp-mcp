@@ -20,6 +20,8 @@ use whatsapp_rust::{
     wacore::types::message::AddressingMode,
 };
 
+use crate::client::{self, LinkState, LinkWait};
+
 /// An async result the [`Sender`] trait can return.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -302,21 +304,35 @@ pub trait Sender: Send + Sync {
 /// The real client.
 pub struct Live {
     clients: watch::Receiver<Option<Arc<Client>>>,
+    status: watch::Receiver<LinkState>,
     acks: send::Acks,
 }
 
 impl Live {
-    /// `clients` publishes the connected client. `acks` is the same map the event handler settles.
+    /// `clients` publishes the client. `status` says whether its socket is up. `acks` is the map the event handler settles.
     #[must_use]
-    pub const fn new(clients: watch::Receiver<Option<Arc<Client>>>, acks: send::Acks) -> Self {
-        Self { clients, acks }
+    pub const fn new(
+        clients: watch::Receiver<Option<Arc<Client>>>,
+        status: watch::Receiver<LinkState>,
+        acks: send::Acks,
+    ) -> Self {
+        Self {
+            clients,
+            status,
+            acks,
+        }
     }
 
-    fn client(&self) -> Result<Arc<Client>, ActError> {
-        self.clients
-            .borrow()
-            .clone()
-            .ok_or(ActError::Send(SendFailure::Offline))
+    async fn client(&self) -> Result<Arc<Client>, ActError> {
+        match client::wait_for_link(&self.status, client::CONNECT_WAIT).await {
+            LinkWait::Ready => self
+                .clients
+                .borrow()
+                .clone()
+                .ok_or(ActError::Send(SendFailure::Offline)),
+            LinkWait::StillConnecting => Err(ActError::Send(SendFailure::Connecting)),
+            LinkWait::Unavailable => Err(ActError::Send(SendFailure::Offline)),
+        }
     }
 
     #[allow(
@@ -324,7 +340,7 @@ impl Live {
         reason = "the client stays for the whole WhatsApp call"
     )]
     async fn run(&self, op: Op) -> Result<Outcome, ActError> {
-        let client = self.client()?;
+        let client = self.client().await?;
         let acks = self.acks.clone();
         match op {
             Op::Send {

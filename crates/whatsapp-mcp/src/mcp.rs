@@ -418,13 +418,17 @@ impl McpServer {
         Parameters(input): Parameters<tools::DownloadQuery>,
     ) -> Result<CallToolResult, CallToolResult> {
         self.require_linked()?;
-        let connected = self.status.now().connected() && self.clients.borrow().is_some();
+        let link = match self.status.wait_connected().await {
+            crate::client::LinkWait::Ready => tools::MediaLink::Connected,
+            crate::client::LinkWait::StillConnecting => tools::MediaLink::Connecting,
+            crate::client::LinkWait::Unavailable => tools::MediaLink::Down,
+        };
         let client = self.clients.borrow().clone();
         let opened = tools::download(
             &self.store,
             &self.data_directory,
             &input,
-            connected,
+            link,
             move |download| async move {
                 let Some(client) = client else {
                     anyhow::bail!("not connected");
