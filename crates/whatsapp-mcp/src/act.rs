@@ -1071,6 +1071,7 @@ impl Act<'_> {
         if !is_group(&target) {
             return Err(sentence("jid should be a group, like 1203...@g.us."));
         }
+        self.will_send(Class::Destructive, &allow_key(&target))?;
         let label = self.label(&target).await?;
         let outcome = self
             .go(
@@ -1188,11 +1189,12 @@ impl Act<'_> {
         if !is_group(&target) {
             return Err(sentence("jid should be a group, like 1203...@g.us."));
         }
+        let class = if add { Class::Send } else { Class::Destructive };
+        self.will_send(class, &allow_key(&target))?;
         let label = self.label(&target).await?;
         let people = input.participants.join("\n");
-        let (class, prompt, op) = if add {
+        let (prompt, op) = if add {
             (
-                Class::Send,
                 format!("Add these people to {label}?\n\n{people}"),
                 Op::AddParticipants {
                     jid: jid_of(&target),
@@ -1201,7 +1203,6 @@ impl Act<'_> {
             )
         } else {
             (
-                Class::Destructive,
                 gate::remove_prompt(&label, &people),
                 Op::RemoveParticipants {
                     jid: jid_of(&target),
@@ -1221,11 +1222,16 @@ impl Act<'_> {
         if !is_group(&target) {
             return Err(sentence("jid should be a group, like 1203...@g.us."));
         }
+        let class = if promote {
+            Class::Ask
+        } else {
+            Class::Destructive
+        };
+        self.will_send(class, &allow_key(&target))?;
         let label = self.label(&target).await?;
         let people = self.people_lines(&input.participants).await?;
-        let (class, prompt, op) = if promote {
+        let (prompt, op) = if promote {
             (
-                Class::Ask,
                 gate::promote_prompt(&label, &people),
                 Op::PromoteAdmins {
                     jid: jid_of(&target),
@@ -1234,7 +1240,6 @@ impl Act<'_> {
             )
         } else {
             (
-                Class::Destructive,
                 gate::demote_prompt(&label, &people),
                 Op::DemoteAdmins {
                     jid: jid_of(&target),
@@ -1450,15 +1455,38 @@ impl Act<'_> {
         };
         let face = self
             .store
-            .face(jid, number.clone())
+            .face(jid.clone(), number.clone())
             .await
             .map_err(|_| store_failed())?;
+        if is_group(target) {
+            let stored = face.name.filter(|name| !name.trim().is_empty());
+            let name = match stored {
+                Some(name) => Some(name),
+                None => self.group_name(&jid).await,
+            };
+            return Ok(gate::chat_label(name.as_deref(), Some(&jid), true));
+        }
         let number = face.number.or(number);
         Ok(gate::chat_label(
             face.name.as_deref(),
             number.as_deref(),
-            is_group(target),
+            false,
         ))
+    }
+
+    /// The name WhatsApp has for a group that isn't in the local store.
+    async fn group_name(&self, jid: &str) -> Option<String> {
+        let outcome = self
+            .sender
+            .perform(Op::GroupInfo {
+                jid: jid.to_owned(),
+            })
+            .await
+            .ok()?;
+        let Outcome::Group(facts) = outcome else {
+            return None;
+        };
+        facts.name.filter(|name| !name.trim().is_empty())
     }
 
     async fn quote(

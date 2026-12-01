@@ -256,16 +256,24 @@ struct Session<C: ClientHandler> {
 }
 
 impl<C: ClientHandler> Session<C> {
-    #[allow(
-        clippy::significant_drop_tightening,
-        reason = "the server session has to live until the client finishes its calls"
-    )]
     async fn open(
         handler: C,
         lifecycle: ClientLifecycleMode,
         config: Config,
     ) -> (Self, Arc<Recorder>) {
-        let recorder = Arc::new(Recorder::new());
+        Self::open_with(handler, lifecycle, config, Arc::new(Recorder::new())).await
+    }
+
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the server session has to live until the client finishes its calls"
+    )]
+    async fn open_with(
+        handler: C,
+        lifecycle: ClientLifecycleMode,
+        config: Config,
+        recorder: Arc<Recorder>,
+    ) -> (Self, Arc<Recorder>) {
         let (server, temp) = linked_with(Arc::clone(&recorder), config).await;
         let (server_read, client_write) = tokio::io::duplex(64 * 1024);
         let (client_read, server_write) = tokio::io::duplex(64 * 1024);
@@ -612,11 +620,41 @@ async fn a_destructive_action_asks_through_mrtr() {
         let (_, prompt, _) = asked(response);
         assert!(prompt.contains("Leave"), "{prompt}");
         assert!(prompt.contains("can't be undone"), "{prompt}");
-        assert_eq!(recorder.calls(), 0);
+        assert!(prompt.contains("120363000000000000@g.us"), "{prompt}");
+        assert!(!prompt.contains("this group"), "{prompt}");
+        assert_eq!(recorder.calls(), 1);
         drop(session);
     })
     .await;
     done.expect("the destructive confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn an_unstored_group_uses_the_name_whatsapp_has() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let config = Config {
+            destructive: true,
+            ..Config::default()
+        };
+        let recorder = Arc::new(Recorder::named("Weekend"));
+        let (session, recorder) =
+            Session::open_with(Modern, modern(), config, Arc::clone(&recorder)).await;
+        let mut arguments = JsonObject::new();
+        arguments.insert("jid".to_owned(), serde_json::json!(GROUP));
+        let response = session
+            .client
+            .call_tool_once(CallToolRequestParams::new("leave_group").with_arguments(arguments))
+            .await
+            .unwrap();
+        let (_, prompt, _) = asked(response);
+        assert!(prompt.contains("Leave Weekend?"), "{prompt}");
+        assert!(!prompt.contains("this group"), "{prompt}");
+        assert!(!prompt.contains(GROUP), "{prompt}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the named group confirmation tripped the timeout");
 }
 
 #[tokio::test]
@@ -677,7 +715,8 @@ async fn update_group_turns_a_png_into_a_jpeg_and_refuses_other_files() {
             .unwrap();
         let (key, prompt, state) = asked(first);
         assert!(prompt.contains("Update the group"), "{prompt}");
-        assert_eq!(recorder.calls(), 0);
+        assert!(!prompt.contains("this group"), "{prompt}");
+        assert_eq!(recorder.calls(), 1);
         let result = complete(
             session
                 .client
@@ -727,7 +766,7 @@ async fn update_group_turns_a_png_into_a_jpeg_and_refuses_other_files() {
         assert_eq!(refused.is_error, Some(true), "{refused:?}");
         let text = error_text(&refused);
         assert!(text.contains("isn't a picture"), "{text}");
-        assert_eq!(recorder.calls(), 1);
+        assert_eq!(recorder.calls(), 3);
         drop(session);
     })
     .await;
@@ -1183,7 +1222,7 @@ async fn a_declined_promotion_does_nothing_and_a_silent_client_is_refused() {
         );
         assert_eq!(declined.is_error, Some(true), "{declined:?}");
         assert!(error_text(&declined).contains("declined"));
-        assert_eq!(recorder.calls(), 0);
+        assert_eq!(recorder.calls(), 2);
         drop(session);
 
         let (silent, recorder) = Session::open(ModernSilent, modern(), allowed_group(false)).await;
@@ -1226,7 +1265,7 @@ async fn a_forged_promotion_is_refused_and_a_promotion_counts_toward_the_rate_li
         );
         assert_eq!(forged.is_error, Some(true), "{forged:?}");
         assert!(error_text(&forged).contains("isn't valid"));
-        assert_eq!(recorder.calls(), 0);
+        assert_eq!(recorder.calls(), 1);
         drop(session);
 
         let config = Config {
@@ -1258,7 +1297,7 @@ async fn a_forged_promotion_is_refused_and_a_promotion_counts_toward_the_rate_li
         );
         assert_eq!(result.is_error, Some(true), "{result:?}");
         assert!(error_text(&result).contains("0 a minute"));
-        assert_eq!(recorder.calls(), 0);
+        assert_eq!(recorder.calls(), 2);
         drop(limited);
     })
     .await;

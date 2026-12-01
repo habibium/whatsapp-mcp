@@ -466,6 +466,7 @@ impl Sender for Disconnected {
 pub struct Recorder {
     calls: std::sync::atomic::AtomicU32,
     picture: std::sync::Mutex<Option<Vec<u8>>>,
+    group: std::sync::Mutex<Option<String>>,
 }
 
 #[cfg(test)]
@@ -476,6 +477,17 @@ impl Recorder {
         Self {
             calls: std::sync::atomic::AtomicU32::new(0),
             picture: std::sync::Mutex::new(None),
+            group: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Answers `get_group_info` with this name.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicU32::new(0),
+            picture: std::sync::Mutex::new(None),
+            group: std::sync::Mutex::new(Some(name.into())),
         }
     }
 
@@ -504,8 +516,20 @@ impl Sender for Recorder {
         {
             *slot = Some(bytes.clone());
         }
+        let group = self.group.lock().ok().and_then(|guard| guard.clone());
         Box::pin(async move {
             match op {
+                Op::GroupInfo { jid } => Ok(Outcome::Group(GroupFacts {
+                    jid,
+                    name: group.filter(|name| !name.trim().is_empty()),
+                    description: None,
+                    members: Vec::new(),
+                    only_admins_send: false,
+                    only_admins_edit: false,
+                    approval_to_join: false,
+                    who_can_add: None,
+                    invite_link: None,
+                })),
                 Op::Send { to, body, .. } => Ok(Outcome::Sent(Delivery {
                     chat: chat_of_recipient(&to),
                     message_id: "M1".to_owned(),

@@ -238,10 +238,7 @@ pub fn leave_prompt(chat: &str) -> String {
 pub fn chat_label(name: Option<&str>, number: Option<&str>, group: bool) -> String {
     let name = name.map(str::trim).filter(|name| !name.is_empty());
     if group {
-        return name.map_or_else(
-            || number.unwrap_or("this group").to_owned(),
-            ToOwned::to_owned,
-        );
+        return name.map_or_else(|| number.unwrap_or("").to_owned(), ToOwned::to_owned);
     }
     match (name, number.filter(|number| !number.is_empty())) {
         (Some(name), Some(number)) => format!("{name} ({number})"),
@@ -550,6 +547,11 @@ mod tests {
             "8801700000001"
         );
         assert_eq!(chat_label(Some("Weekend"), None, true), "Weekend");
+        assert_eq!(
+            chat_label(None, Some("120363000000000000@g.us"), true),
+            "120363000000000000@g.us"
+        );
+        assert_eq!(chat_label(None, None, true), "");
         assert_eq!(
             block_prompt("Ada (8801700000001)"),
             "Block Ada (8801700000001)?\n\nThis blocks them."
