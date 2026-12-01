@@ -263,6 +263,26 @@ pub struct BlockContact {
     pub jid: String,
 }
 
+/// `get_blocklist`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BlockList {
+    /// People this account has blocked.
+    pub blocked: Vec<BlockedPerson>,
+    /// Whether anyone is blocked.
+    pub message: String,
+}
+
+/// One blocked contact.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BlockedPerson {
+    /// As WhatsApp addresses them.
+    pub jid: String,
+    /// Their phone number, when it is known.
+    pub number: Option<String>,
+    /// Their saved name, when there is one.
+    pub name: Option<String>,
+}
+
 /// `set_status_text`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StatusText {
@@ -1063,6 +1083,42 @@ impl Act<'_> {
     /// The user declines, or WhatsApp didn't take it.
     pub async fn unblock_contact(&self, input: BlockContact) -> Result<SendReport, ToolFail> {
         self.set_blocked(input, false).await
+    }
+
+    /// People this account has blocked.
+    ///
+    /// # Errors
+    /// WhatsApp isn't connected, or it didn't answer.
+    pub async fn blocklist(&self) -> Result<BlockList, ToolFail> {
+        let Outcome::Blocklist(entries) =
+            self.sender.perform(Op::Blocklist).await.map_err(from_act)?
+        else {
+            return Err(sentence(
+                "WhatsApp answered in a way this tool doesn't use.",
+            ));
+        };
+        let mut blocked = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let face = self
+                .store
+                .face(entry.jid.clone(), entry.number.clone())
+                .await
+                .map_err(|_| store_failed())?;
+            blocked.push(BlockedPerson {
+                jid: entry.jid,
+                number: face.number.or(entry.number),
+                name: face.name,
+            });
+        }
+        let message = if blocked.is_empty() {
+            "Nobody is blocked."
+        } else {
+            "People you've blocked."
+        };
+        Ok(BlockList {
+            blocked,
+            message: message.to_owned(),
+        })
     }
 
     /// The user's name, about text, and picture URL.

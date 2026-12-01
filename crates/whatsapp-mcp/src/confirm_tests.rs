@@ -1027,3 +1027,35 @@ async fn unblock_contact_asks_even_when_sending_is_allowed() {
     .await;
     done.expect("the unblock confirmation tripped the timeout");
 }
+
+#[tokio::test]
+async fn get_blocklist_names_people_without_asking_or_counting() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let config = Config {
+            send: SendMode::Off,
+            max_sends_per_minute: 0,
+            max_sends_per_day: 0,
+            ..Config::default()
+        };
+        let (session, recorder) = Session::open(ModernSilent, modern(), config).await;
+        seed_ada(&session.temp.root);
+        let result = session
+            .client
+            .call_tool(CallToolRequestParams::new("get_blocklist"))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let body = result.structured_content.expect("a block list");
+        assert_eq!(body["message"], "People you've blocked.");
+        assert_eq!(body["blocked"][0]["name"], "Ada");
+        assert_eq!(body["blocked"][0]["number"], NUMBER);
+        assert_eq!(
+            body["blocked"][0]["jid"],
+            format!("{NUMBER}@s.whatsapp.net")
+        );
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("get_blocklist tripped the timeout");
+}

@@ -195,6 +195,8 @@ pub enum Op {
         /// The phone number or lid jid.
         who: String,
     },
+    /// The account's block list.
+    Blocklist,
     /// The user's profile.
     Profile,
     /// The user's about text.
@@ -303,6 +305,17 @@ pub enum Outcome {
     Profile(ProfileFacts),
     /// An action that isn't a new message. The string says what happened.
     Done(String),
+    /// People the account has blocked.
+    Blocklist(Vec<BlockedContact>),
+}
+
+/// One person on the block list, before a saved name is filled in.
+#[derive(Clone, Debug)]
+pub struct BlockedContact {
+    /// As WhatsApp addresses them.
+    pub jid: String,
+    /// Their phone number, when the jid is a phone jid.
+    pub number: Option<String>,
 }
 
 /// Sends and changes WhatsApp. Tests use a fake.
@@ -409,6 +422,7 @@ impl Live {
             Op::LeaveGroup { jid } => leave_group(&client, jid).await,
             Op::Block { who } => set_blocked(&client, who, true).await,
             Op::Unblock { who } => set_blocked(&client, who, false).await,
+            Op::Blocklist => blocklist(&client).await,
             Op::Profile => profile(&client).await,
             Op::SetStatus { text } => set_status(&client, text).await,
         }
@@ -486,6 +500,10 @@ impl Sender for Recorder {
                     media: None,
                     reply_to: None,
                 })),
+                Op::Blocklist => Ok(Outcome::Blocklist(vec![BlockedContact {
+                    jid: "8801700000001@s.whatsapp.net".to_owned(),
+                    number: Some("8801700000001".to_owned()),
+                }])),
                 _ => Ok(Outcome::Done("Done.".to_owned())),
             }
         })
@@ -983,6 +1001,25 @@ async fn change_members(
         "Removed them from the group."
     };
     Ok(Outcome::Done(message.to_owned()))
+}
+
+async fn blocklist(client: &Client) -> Result<Outcome, ActError> {
+    let entries = limited(REQUEST_LIMIT, async {
+        client.blocking().get_blocklist().await.map_err(refused)
+    })
+    .await?;
+    let blocked = entries
+        .into_iter()
+        .map(|entry| {
+            let jid = entry.jid.to_non_ad();
+            let number = jid.is_pn().then(|| jid.user.to_string());
+            BlockedContact {
+                jid: jid.to_string(),
+                number,
+            }
+        })
+        .collect();
+    Ok(Outcome::Blocklist(blocked))
 }
 
 async fn set_blocked(client: &Client, who: String, block: bool) -> Result<Outcome, ActError> {

@@ -740,6 +740,18 @@ impl McpServer {
         gated(self.act(&context).unblock_contact(input).await)
     }
 
+    /// The account's block list.
+    #[tool(
+        description = "List the people this account has blocked, with names when they are saved. This does not ask, and it is not rate limited."
+    )]
+    async fn get_blocklist(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<act::BlockList>, CallToolResult> {
+        self.require_linked()?;
+        self.act(&context).blocklist().await.map(Json).map_err(fail)
+    }
+
     /// The user's profile.
     #[tool(description = "Get the user's own name, about text, and profile picture URL.")]
     async fn get_profile(
