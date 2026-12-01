@@ -180,6 +180,20 @@ pub enum Op {
         /// Phone numbers.
         members: Vec<String>,
     },
+    /// Make people admins.
+    PromoteAdmins {
+        /// The group jid.
+        jid: String,
+        /// Phone numbers.
+        members: Vec<String>,
+    },
+    /// Take admin away.
+    DemoteAdmins {
+        /// The group jid.
+        jid: String,
+        /// Phone numbers.
+        members: Vec<String>,
+    },
     /// Leave a group.
     LeaveGroup {
         /// The group jid.
@@ -419,6 +433,8 @@ impl Live {
             Op::RemoveParticipants { jid, members } => {
                 change_members(&client, jid, members, false).await
             }
+            Op::PromoteAdmins { jid, members } => change_admins(&client, jid, members, true).await,
+            Op::DemoteAdmins { jid, members } => change_admins(&client, jid, members, false).await,
             Op::LeaveGroup { jid } => leave_group(&client, jid).await,
             Op::Block { who } => set_blocked(&client, who, true).await,
             Op::Unblock { who } => set_blocked(&client, who, false).await,
@@ -1062,6 +1078,43 @@ async fn contact_jid(client: &Client, who: &str) -> Result<Jid, ActError> {
         ));
     }
     person(client, who).await
+}
+
+async fn change_admins(
+    client: &Client,
+    jid: String,
+    members: Vec<String>,
+    promote: bool,
+) -> Result<Outcome, ActError> {
+    let jid = parse_jid(&jid)?;
+    let mut people = Vec::with_capacity(members.len());
+    for member in &members {
+        people.push(person(client, member).await?);
+    }
+    limited(REQUEST_LIMIT, async {
+        if promote {
+            client
+                .groups()
+                .promote_participants(&jid, &people)
+                .await
+                .map(|_| ())
+                .map_err(refused)
+        } else {
+            client
+                .groups()
+                .demote_participants(&jid, &people)
+                .await
+                .map(|_| ())
+                .map_err(refused)
+        }
+    })
+    .await?;
+    let message = if promote {
+        "Promoted them."
+    } else {
+        "Demoted them."
+    };
+    Ok(Outcome::Done(message.to_owned()))
 }
 
 async fn leave_group(client: &Client, jid: String) -> Result<Outcome, ActError> {

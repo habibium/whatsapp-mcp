@@ -1046,6 +1046,22 @@ impl Act<'_> {
         self.members(input, false).await
     }
 
+    /// Makes people admins. This always asks.
+    ///
+    /// # Errors
+    /// The user declines, or WhatsApp didn't take it.
+    pub async fn promote_admins(&self, input: Participants) -> Result<SendReport, ToolFail> {
+        self.admins(input, true).await
+    }
+
+    /// Takes admin away. This always asks.
+    ///
+    /// # Errors
+    /// Destructive actions are off, the user declines, or WhatsApp didn't take it.
+    pub async fn demote_admins(&self, input: Participants) -> Result<SendReport, ToolFail> {
+        self.admins(input, false).await
+    }
+
     /// Leaves a group. This always asks.
     ///
     /// # Errors
@@ -1195,6 +1211,51 @@ impl Act<'_> {
         };
         let outcome = self.go(class, &allow_key(&target), &prompt, op).await?;
         done(outcome)
+    }
+
+    async fn admins(&self, input: Participants, promote: bool) -> Result<SendReport, ToolFail> {
+        if input.participants.is_empty() {
+            return Err(sentence("Say who."));
+        }
+        let target = parse_chat(&input.jid)?;
+        if !is_group(&target) {
+            return Err(sentence("jid should be a group, like 1203...@g.us."));
+        }
+        let label = self.label(&target).await?;
+        let people = self.people_lines(&input.participants).await?;
+        let (class, prompt, op) = if promote {
+            (
+                Class::Ask,
+                gate::promote_prompt(&label, &people),
+                Op::PromoteAdmins {
+                    jid: jid_of(&target),
+                    members: input.participants,
+                },
+            )
+        } else {
+            (
+                Class::Destructive,
+                gate::demote_prompt(&label, &people),
+                Op::DemoteAdmins {
+                    jid: jid_of(&target),
+                    members: input.participants,
+                },
+            )
+        };
+        let outcome = self.go(class, &allow_key(&target), &prompt, op).await?;
+        done(outcome)
+    }
+
+    async fn people_lines(&self, participants: &[String]) -> Result<String, ToolFail> {
+        let mut lines = Vec::with_capacity(participants.len());
+        for raw in participants {
+            let line = match parse_chat(raw) {
+                Ok(Target::Number(number)) => self.label(&Target::Number(number)).await?,
+                _ => raw.trim().to_owned(),
+            };
+            lines.push(line);
+        }
+        Ok(lines.join("\n"))
     }
 
     async fn set_blocked(&self, input: BlockContact, block: bool) -> Result<SendReport, ToolFail> {

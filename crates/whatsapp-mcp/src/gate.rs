@@ -33,7 +33,7 @@ pub enum Class {
     Send,
     /// Always asks. `send = "allow"` and `allow_send_to` do not skip it.
     Ask,
-    /// Deleting for everyone, removing someone, leaving a group, or blocking a contact.
+    /// Deleting for everyone, removing someone, leaving a group, blocking, or demoting an admin.
     Destructive,
 }
 
@@ -168,6 +168,18 @@ pub fn block_prompt(person: &str) -> String {
 #[must_use]
 pub fn unblock_prompt(person: &str) -> String {
     format!("Unblock {person}?")
+}
+
+/// The dialog for promoting group admins.
+#[must_use]
+pub fn promote_prompt(group: &str, people: &str) -> String {
+    format!("Promote these people in {group}?\n\n{people}")
+}
+
+/// The dialog for demoting group admins.
+#[must_use]
+pub fn demote_prompt(group: &str, people: &str) -> String {
+    format!("Demote these people in {group}?\n\n{people}\n\nThis takes away their admin role.")
 }
 
 /// The dialog for a text message.
@@ -545,6 +557,14 @@ mod tests {
         assert_eq!(
             unblock_prompt("Ada (8801700000001)"),
             "Unblock Ada (8801700000001)?"
+        );
+        assert_eq!(
+            promote_prompt("Weekend", "Ada (8801700000001)"),
+            "Promote these people in Weekend?\n\nAda (8801700000001)"
+        );
+        assert_eq!(
+            demote_prompt("Weekend", "Ada (8801700000001)"),
+            "Demote these people in Weekend?\n\nAda (8801700000001)\n\nThis takes away their admin role."
         );
     }
 

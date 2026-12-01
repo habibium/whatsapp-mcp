@@ -26,6 +26,7 @@ use crate::{
 };
 
 const NUMBER: &str = "8801700000001";
+const GROUP: &str = "120363000000000000@g.us";
 
 struct Asking {
     action: ElicitationAction,
@@ -746,6 +747,36 @@ fn seed_ada(root: &std::path::Path) {
         .unwrap();
 }
 
+fn seed_weekend(root: &std::path::Path) {
+    use diesel::{
+        Connection as _, RunQueryDsl as _, sql_query, sql_types::Text, sqlite::SqliteConnection,
+    };
+    let path = root.join("whatsapp.db");
+    let mut connection =
+        SqliteConnection::establish(path.to_str().expect("a utf-8 database path")).unwrap();
+    sql_query("INSERT INTO chats (jid, kind, name) VALUES (?, 'group', ?)")
+        .bind::<Text, _>(GROUP)
+        .bind::<Text, _>("Weekend")
+        .execute(&mut connection)
+        .unwrap();
+}
+
+fn admin_args() -> JsonObject {
+    let mut arguments = JsonObject::new();
+    arguments.insert("jid".to_owned(), serde_json::json!(GROUP));
+    arguments.insert("participants".to_owned(), serde_json::json!([NUMBER]));
+    arguments
+}
+
+fn allowed_group(destructive: bool) -> Config {
+    Config {
+        send: SendMode::Allow,
+        destructive,
+        allow_send_to: vec![GROUP.to_owned()],
+        ..Config::default()
+    }
+}
+
 fn allowed_destructive() -> Config {
     Config {
         send: SendMode::Allow,
@@ -1058,4 +1089,240 @@ async fn get_blocklist_names_people_without_asking_or_counting() {
     })
     .await;
     done.expect("get_blocklist tripped the timeout");
+}
+
+#[tokio::test]
+async fn promote_admins_asks_even_when_sending_is_allowed_and_a_replay_is_refused() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (session, recorder) = Session::open(Modern, modern(), allowed_group(false)).await;
+        seed_ada(&session.temp.root);
+        seed_weekend(&session.temp.root);
+        let arguments = admin_args();
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("promote_admins").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, prompt, state) = asked(first);
+        assert!(prompt.contains("Promote"), "{prompt}");
+        assert!(prompt.contains("Weekend"), "{prompt}");
+        assert!(prompt.contains(&format!("Ada ({NUMBER})")), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+        let promoted = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "promote_admins",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments.clone(),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(promoted.is_error, Some(true), "{promoted:?}");
+        assert_eq!(recorder.calls(), 1);
+        let replay = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "promote_admins",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(replay.is_error, Some(true), "{replay:?}");
+        assert!(error_text(&replay).contains("already used"));
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the promote confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_declined_promotion_does_nothing_and_a_silent_client_is_refused() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (session, recorder) = Session::open(Modern, modern(), allowed_group(false)).await;
+        let arguments = admin_args();
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("promote_admins").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, _, state) = asked(first);
+        let declined = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "promote_admins",
+                    &key,
+                    &state,
+                    "decline",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(declined.is_error, Some(true), "{declined:?}");
+        assert!(error_text(&declined).contains("declined"));
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+
+        let (silent, recorder) = Session::open(ModernSilent, modern(), allowed_group(false)).await;
+        let refused = complete(
+            silent
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("promote_admins").with_arguments(admin_args()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = error_text(&refused);
+        assert!(text.contains("can't ask"), "{text}");
+        assert!(!text.contains("allow-send"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(silent);
+    })
+    .await;
+    done.expect("the declined promotion tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_forged_promotion_is_refused_and_a_promotion_counts_toward_the_rate_limit() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (session, recorder) = Session::open(Modern, modern(), allowed_group(false)).await;
+        let forged = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "promote_admins",
+                    "confirm",
+                    "forged",
+                    "accept",
+                    admin_args(),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(forged.is_error, Some(true), "{forged:?}");
+        assert!(error_text(&forged).contains("isn't valid"));
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+
+        let config = Config {
+            max_sends_per_minute: 0,
+            ..allowed_group(false)
+        };
+        let (limited, recorder) = Session::open(Modern, modern(), config).await;
+        let arguments = admin_args();
+        let first = limited
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("promote_admins").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, _, state) = asked(first);
+        let result = complete(
+            limited
+                .client
+                .call_tool_once(retry_tool(
+                    "promote_admins",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(error_text(&result).contains("0 a minute"));
+        assert_eq!(recorder.calls(), 0);
+        drop(limited);
+    })
+    .await;
+    done.expect("the promotion refusals tripped the timeout");
+}
+
+#[tokio::test]
+async fn demote_admins_asks_when_destructive_is_on_and_is_refused_otherwise() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (off, recorder) = Session::open(Modern, modern(), allowed_group(false)).await;
+        let refused = complete(
+            off.client
+                .call_tool_once(
+                    CallToolRequestParams::new("demote_admins").with_arguments(admin_args()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(error_text(&refused).contains("turned off"));
+        assert_eq!(recorder.calls(), 0);
+        drop(off);
+
+        let (silent, recorder) = Session::open(ModernSilent, modern(), allowed_group(true)).await;
+        let cant_ask = complete(
+            silent
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("demote_admins").with_arguments(admin_args()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(cant_ask.is_error, Some(true), "{cant_ask:?}");
+        assert!(error_text(&cant_ask).contains("can't ask"));
+        assert_eq!(recorder.calls(), 0);
+        drop(silent);
+
+        let (session, recorder) = Session::open(Modern, modern(), allowed_group(true)).await;
+        seed_ada(&session.temp.root);
+        seed_weekend(&session.temp.root);
+        let arguments = admin_args();
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("demote_admins").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, prompt, state) = asked(first);
+        assert!(prompt.contains("Demote"), "{prompt}");
+        assert!(prompt.contains("Weekend"), "{prompt}");
+        assert!(prompt.contains(&format!("Ada ({NUMBER})")), "{prompt}");
+        assert!(prompt.contains("admin role"), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+        let demoted = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "demote_admins",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(demoted.is_error, Some(true), "{demoted:?}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the demote confirmation tripped the timeout");
 }
