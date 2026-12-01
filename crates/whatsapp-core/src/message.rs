@@ -53,7 +53,7 @@ pub enum Chat {
 /// Someone's reaction to a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reaction {
-    /// As WhatsApp addressed whoever reacted. Empty for the account's own.
+    /// As WhatsApp addressed whoever reacted. The account's own is its phone jid.
     pub sender_jid: String,
     /// Their phone number, when the message carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +242,16 @@ pub fn phone_number(jid: &Jid) -> Option<String> {
     jid.server.is_pn_family().then(|| jid.user.to_string())
 }
 
+fn phone_jid(jid: &Jid) -> Option<String> {
+    let bare = jid.to_non_ad();
+    phone_number(&bare).map(|number| format!("{number}@s.whatsapp.net"))
+}
+
+/// The account's phone jid on a message it sent, from the sender or its paired number.
+fn own_phone(source: &MessageSource) -> Option<String> {
+    phone_jid(&source.sender).or_else(|| source.sender_alt.as_ref().and_then(phone_jid))
+}
+
 /// The sender's phone number on a live message, and never the account's own.
 #[must_use]
 pub fn carried_number(source: &MessageSource) -> Option<String> {
@@ -409,19 +419,29 @@ pub fn read_live(message: &InboundMessage) -> Option<(Chat, Live)> {
                 text,
                 mentions,
             },
-            Content::Reaction { message_id, emoji } => Live::Reacted {
-                message_id,
-                reaction: Reaction {
-                    sender_jid: if source.is_from_me {
-                        String::new()
-                    } else {
-                        source.sender.to_non_ad().to_string()
+            Content::Reaction { message_id, emoji } => {
+                let (sender_jid, sender_number) = if source.is_from_me {
+                    let sender_jid = own_phone(source).unwrap_or_default();
+                    let sender_number = sender_jid
+                        .strip_suffix("@s.whatsapp.net")
+                        .map(str::to_owned);
+                    (sender_jid, sender_number)
+                } else {
+                    (
+                        source.sender.to_non_ad().to_string(),
+                        carried_number(source),
+                    )
+                };
+                Live::Reacted {
+                    message_id,
+                    reaction: Reaction {
+                        sender_jid,
+                        sender_number,
+                        from_me: source.is_from_me,
+                        emoji,
                     },
-                    sender_number: carried_number(source),
-                    from_me: source.is_from_me,
-                    emoji,
-                },
-            },
+                }
+            }
             Content::Revoke { message_id } => Live::Removed { message_id },
             Content::Nothing => return None,
         },
@@ -596,6 +616,47 @@ mod tests {
                 emoji: "👍".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn the_owners_live_reaction_uses_their_phone_jid() {
+        use std::sync::Arc;
+
+        use whatsapp_rust::wacore::{
+            time::Timestamp,
+            types::{events::InboundMessage, message::MessageInfo},
+        };
+
+        let live = |sender: &str, alt: Option<&str>| {
+            let mut info = MessageInfo::default();
+            info.source.chat = "120363000000000000@g.us".parse().unwrap();
+            info.source.is_group = true;
+            info.source.is_from_me = true;
+            info.source.sender = sender.parse().unwrap();
+            info.source.sender_alt = alt.map(|jid| jid.parse().unwrap());
+            info.timestamp = Timestamp::from_secs(1_700_000_000).unwrap();
+            info.id = "R1".into();
+            let message = InboundMessage::builder()
+                .message(Arc::new(reacting("A1", "👍")))
+                .info(Arc::new(info))
+                .build();
+            let Live::Reacted { reaction, .. } = read_live(&message).unwrap().1 else {
+                panic!("a reaction");
+            };
+            reaction
+        };
+
+        let phone = format!("{BOB}@s.whatsapp.net");
+        let from_phone = live(&phone, None);
+        assert_eq!(from_phone.sender_jid, phone);
+        assert_eq!(from_phone.sender_number.as_deref(), Some(BOB));
+
+        let from_lid = live("111@lid", Some(&phone));
+        assert_eq!(from_lid.sender_jid, phone);
+        assert_eq!(from_lid.sender_number.as_deref(), Some(BOB));
+
+        let unknown = live("111@lid", None);
+        assert!(unknown.sender_jid.is_empty(), "{}", unknown.sender_jid);
     }
 
     #[test]

@@ -212,7 +212,7 @@ fn number_in(jid: &str) -> Option<String> {
 }
 
 /// The reactions WhatsApp gives with a message, latest first.
-fn reactions_of(info: &wa::WebMessageInfo, chat_jid: &str) -> Vec<Reaction> {
+fn reactions_of(info: &wa::WebMessageInfo, chat_jid: &str, own: &str) -> Vec<Reaction> {
     let mut reactions = Vec::new();
     let mut given: Vec<&wa::Reaction> = info.reactions.iter().collect();
     given.sort_by_key(|reaction| reaction.sender_timestamp_ms.unwrap_or_default());
@@ -221,11 +221,7 @@ fn reactions_of(info: &wa::WebMessageInfo, chat_jid: &str) -> Vec<Reaction> {
             continue;
         };
         let from_me = key.from_me.unwrap_or(false);
-        let sender_jid = if from_me {
-            String::new()
-        } else {
-            author(false, key.participant.as_deref(), chat_jid, "")
-        };
+        let sender_jid = author(from_me, key.participant.as_deref(), chat_jid, own);
         apply_reaction(
             &mut reactions,
             Reaction {
@@ -269,11 +265,7 @@ fn read_entry(info: &wa::WebMessageInfo, chat_jid: &str, own: &str) -> Option<En
             emoji,
         } => {
             let participant = key.participant.as_deref().or(info.participant.as_deref());
-            let sender_jid = if from_me {
-                String::new()
-            } else {
-                author(false, participant, chat_jid, own)
-            };
+            let sender_jid = author(from_me, participant, chat_jid, own);
             return Some(Entry::Reaction(
                 target,
                 Reaction {
@@ -308,7 +300,7 @@ fn read_entry(info: &wa::WebMessageInfo, chat_jid: &str, own: &str) -> Option<En
             mentions,
             edited: false,
             media,
-            reactions: reactions_of(info, chat_jid),
+            reactions: reactions_of(info, chat_jid, own),
         },
     })))
 }
@@ -620,20 +612,29 @@ mod tests {
             10,
         );
 
-        let parsed = parse(&chunk, None, &format!("{OWN}@s.whatsapp.net")).unwrap();
+        let own = format!("{OWN}@s.whatsapp.net");
+        let ada = format!("{ADA}@s.whatsapp.net");
+        let parsed = parse(&chunk, None, &own).unwrap();
         assert_eq!(parsed.messages.len(), 1);
         let reactions = &parsed.messages[0].body.reactions;
         // Ada's ❤️ in the chunk replaced her 😂; the owner's 👍 stays
-        let seen: Vec<(&str, bool, Option<&str>)> = reactions
+        let seen: Vec<(&str, bool, &str, Option<&str>)> = reactions
             .iter()
             .map(|reaction| {
                 (
                     reaction.emoji.as_str(),
                     reaction.from_me,
+                    reaction.sender_jid.as_str(),
                     reaction.sender_number.as_deref(),
                 )
             })
             .collect();
-        assert_eq!(seen, [("❤️", false, Some(ADA)), ("👍", true, None)]);
+        assert_eq!(
+            seen,
+            [
+                ("❤️", false, ada.as_str(), Some(ADA)),
+                ("👍", true, own.as_str(), Some(OWN)),
+            ]
+        );
     }
 }

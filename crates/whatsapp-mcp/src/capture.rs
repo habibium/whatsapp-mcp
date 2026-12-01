@@ -106,6 +106,7 @@ impl Inbox {
         };
         let feed = Feed {
             changes: self.inner.changes.clone(),
+            own: Arc::clone(&self.inner.own),
         };
         builder
             .with_history_sync_admission(Admit)
@@ -129,14 +130,21 @@ impl Inbox {
 
     /// Keeps the user's own reaction.
     pub fn reacted(&self, chat: Chat, message_id: String, emoji: String) {
+        let own = self
+            .inner
+            .own
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (sender_jid, sender_number) = own_sender(&own);
         let _ = self.inner.changes.send(Change::Incoming(Incoming {
             chat,
             lids: Vec::new(),
             live: Live::Reacted {
                 message_id,
                 reaction: Reaction {
-                    sender_jid: String::new(),
-                    sender_number: None,
+                    sender_jid,
+                    sender_number,
                     from_me: true,
                     emoji,
                 },
@@ -482,6 +490,7 @@ impl HistorySyncCaptureHook for Hook {
 
 struct Feed {
     changes: mpsc::UnboundedSender<Change>,
+    own: Arc<RwLock<String>>,
 }
 
 impl Feed {
@@ -494,8 +503,13 @@ impl EventHandler for Feed {
     fn handle_event(&self, event: Arc<Event>) {
         match &*event {
             Event::Messages(batch) => {
+                let own = self
+                    .own
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 for message in batch.messages.iter() {
-                    if let Some(change) = incoming_of(message) {
+                    if let Some(change) = incoming_of(message, &own) {
                         self.send(change);
                     }
                 }
@@ -570,10 +584,31 @@ impl EventHandler for Feed {
 /// A live message as a store change. View-once and bookkeeping carry nothing to keep.
 pub fn incoming_of(
     message: &whatsapp_rust::wacore::types::events::InboundMessage,
+    own: &str,
 ) -> Option<Change> {
-    let (chat, live) = read_live(message)?;
+    let (chat, mut live) = read_live(message)?;
+    if let Live::Reacted { reaction, .. } = &mut live
+        && reaction.from_me
+        && !reaction.sender_jid.ends_with("@s.whatsapp.net")
+        && !own.is_empty()
+    {
+        let (sender_jid, sender_number) = own_sender(own);
+        reaction.sender_jid = sender_jid;
+        reaction.sender_number = sender_number;
+    }
     let lids = lids_of(&message.info.source);
     Some(Change::Incoming(Incoming { chat, live, lids }))
+}
+
+/// The owner's phone jid, or `me` when the number is not known yet.
+fn own_sender(own: &str) -> (String, Option<String>) {
+    if own.is_empty() {
+        return ("me".to_owned(), None);
+    }
+    (
+        own.to_owned(),
+        own.strip_suffix("@s.whatsapp.net").map(str::to_owned),
+    )
 }
 
 fn lids_of(source: &whatsapp_rust::wacore::types::message::MessageSource) -> Vec<(String, String)> {
@@ -731,10 +766,123 @@ mod tests {
         image.view_once = Some(true);
         let mut once = wa::Message::default();
         once.image_message = MessageField::some(image);
-        assert!(incoming_of(&inbound(once)).is_none());
+        assert!(incoming_of(&inbound(once), "").is_none());
 
         let mut text = wa::Message::default();
         text.conversation = Some("kept".to_owned());
-        assert!(incoming_of(&inbound(text)).is_some());
+        assert!(incoming_of(&inbound(text), "").is_some());
+    }
+
+    #[test]
+    fn a_live_own_reaction_addressed_by_lid_keeps_the_phone_jid() {
+        let mut info = MessageInfo::default();
+        info.source.chat = "120363000000000000@g.us".parse().unwrap();
+        info.source.is_group = true;
+        info.source.is_from_me = true;
+        info.source.sender = "111@lid".parse().unwrap();
+        info.timestamp = Timestamp::from_secs(1_700_000_000).unwrap();
+        info.id = "R1".into();
+        let mut key = wa::MessageKey::default();
+        key.id = Some("A1".to_owned());
+        let mut reaction = wa::message::ReactionMessage::default();
+        reaction.key = MessageField::some(key);
+        reaction.text = Some("👍".to_owned());
+        let mut message = wa::Message::default();
+        message.reaction_message = MessageField::some(reaction);
+        let inbound = InboundMessage::builder()
+            .message(Arc::new(message))
+            .info(Arc::new(info))
+            .build();
+        let Change::Incoming(incoming) =
+            incoming_of(&inbound, "8801700000009@s.whatsapp.net").unwrap()
+        else {
+            panic!("a live reaction is a message change");
+        };
+        let Live::Reacted { reaction, .. } = incoming.live else {
+            panic!("a reaction");
+        };
+        assert_eq!(reaction.sender_jid, "8801700000009@s.whatsapp.net");
+        assert_eq!(reaction.sender_number.as_deref(), Some("8801700000009"));
+        assert!(reaction.from_me);
+    }
+
+    #[tokio::test]
+    async fn the_owners_reaction_is_stored_with_their_phone_jid() {
+        use whatsapp_core::message::{Kind, Record};
+
+        let root = std::env::temp_dir().join(format!(
+            "whatsapp-mcp-react-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut paths = crate::paths::Paths::resolve(Some(root.clone()), None).unwrap();
+        paths.prepare().unwrap();
+        let database = crate::db::open(&paths).await.unwrap();
+        let own = "8801700000009";
+        let inbox = Inbox::start(
+            &database,
+            whatsapp_core::device::HistoryRequest::Days(1),
+            Some(own),
+        );
+        let store = Store::new(&database);
+        let chat = Chat::Number("8801700000001".to_owned());
+        store
+            .apply(Change::Incoming(Incoming {
+                chat: chat.clone(),
+                lids: Vec::new(),
+                live: Live::Arrived {
+                    message_id: "A1".to_owned(),
+                    from_me: false,
+                    sent_at: chrono::Utc::now(),
+                    expires_at: None,
+                    record: Record {
+                        sender_jid: "8801700000001@s.whatsapp.net".to_owned(),
+                        sender_number: Some("8801700000001".to_owned()),
+                        sender_name: None,
+                        kind: Kind::Text,
+                        text: Some("Hello".to_owned()),
+                        file_name: None,
+                        reply_to: None,
+                        mentions: Vec::new(),
+                        edited: false,
+                        media: None,
+                        reactions: Vec::new(),
+                    },
+                },
+            }))
+            .await
+            .unwrap();
+        inbox.reacted(chat, "A1".to_owned(), "👍".to_owned());
+        inbox.shutdown().await;
+
+        let reactions = store
+            .read(|connection| {
+                use diesel::{
+                    OptionalExtension as _, RunQueryDsl as _, sql_query, sql_types::Text,
+                };
+                #[derive(diesel::QueryableByName)]
+                struct Row {
+                    #[diesel(sql_type = Text)]
+                    reactions: String,
+                }
+                let row = sql_query("SELECT reactions FROM messages WHERE message_id = 'A1'")
+                    .get_result::<Row>(connection)
+                    .optional()
+                    .map_err(|error| {
+                        whatsapp_rust::wacore::store::error::StoreError::Database(Box::new(error))
+                    })?;
+                Ok(row.map(|row| row.reactions))
+            })
+            .await;
+        let _ = std::fs::remove_dir_all(&root);
+        let reactions = reactions.unwrap().unwrap();
+        assert!(
+            reactions.contains(&format!("{own}@s.whatsapp.net")),
+            "{reactions}"
+        );
+        assert!(reactions.contains(own), "{reactions}");
     }
 }
