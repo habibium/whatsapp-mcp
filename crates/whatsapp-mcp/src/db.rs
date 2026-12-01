@@ -70,9 +70,11 @@ pub async fn forget(database: &SqliteDatabase) -> anyhow::Result<()> {
 ///
 /// The store commits in WAL mode with `synchronous = NORMAL`, so a commit reaches the WAL
 /// without an fsync. A `PASSIVE` checkpoint copies what it can without waiting on a reader,
-/// and `sync_all` on the database and the WAL pushes those pages out. A `FULL` or `TRUNCATE`
-/// checkpoint can sit for the pool's busy timeout inside a blocking thread, and dropping
-/// that wait does not cancel it.
+/// and `sync_all` on the database and the WAL pushes those pages out. Those files are opened
+/// for writing and neither created nor truncated: on Windows `FlushFileBuffers` rejects a
+/// read-only handle, and a missing WAL is not an error. A `FULL` or `TRUNCATE` checkpoint
+/// can sit for the pool's busy timeout inside a blocking thread, and dropping that wait
+/// does not cancel it.
 pub async fn sync_writes(database: &SqliteDatabase, path: &Path) -> anyhow::Result<()> {
     database
         .shared()
@@ -124,7 +126,14 @@ fn sqlite_config() -> SqliteDatabaseConfig {
 }
 
 fn sync_file(path: &Path) -> anyhow::Result<()> {
-    match std::fs::File::open(path) {
+    // `File::open` is read-only. Windows `FlushFileBuffers` (what `sync_all` calls) then
+    // returns access denied, including for the shutdown flush. A missing WAL is normal.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(false)
+        .truncate(false)
+        .open(path)
+    {
         Ok(file) => file.sync_all().map_err(Into::into),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -209,8 +218,43 @@ mod tests {
         let mut paths = Paths::resolve(Some(root), None).unwrap();
         paths.prepare().unwrap();
         let database = open(&paths).await.unwrap();
-        sync_writes(&database, &paths.database()).await.unwrap();
+        let database_path = paths.database();
+        sync_writes(&database, &database_path).await.unwrap();
+        assert!(
+            std::fs::metadata(&database_path).unwrap().len() > 0,
+            "syncing truncated the database"
+        );
         drop(database);
         let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[test]
+    fn a_missing_wal_is_not_an_error() {
+        let path = std::env::temp_dir().join(format!(
+            "whatsapp-mcp-missing-wal-{}-{}.db-wal",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        sync_file(&path).unwrap();
+    }
+
+    #[test]
+    fn sync_file_does_not_truncate() {
+        let path = std::env::temp_dir().join(format!(
+            "whatsapp-mcp-sync-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"pages").unwrap();
+        sync_file(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"pages");
+        let _ = std::fs::remove_file(&path);
     }
 }
