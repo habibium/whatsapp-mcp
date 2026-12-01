@@ -1,8 +1,10 @@
 //! The local socket a relay's stdio is copied onto.
 //!
-//! Linux and macOS use a Unix socket in the data directory. Windows uses a named pipe whose name
-//! is a hash of that directory: a pipe name can't hold a path. A named pipe disappears when the
-//! holder exits, so a crash leaves nothing to clean up. A Unix socket file does not.
+//! Linux and macOS use a Unix socket: `instance.sock` in the data directory when that path fits
+//! in `sun_path`, and a short file under `/tmp/whatsapp-mcp-<uid>/` when it does not. Windows
+//! uses a named pipe whose name is a hash of that directory: a pipe name can't hold a path. A
+//! named pipe disappears when the holder exits, so a crash leaves nothing to clean up. A Unix
+//! socket file does not.
 
 use std::{path::Path, time::Duration};
 
@@ -49,9 +51,13 @@ pub fn listen(
 /// Bytes only. A confirmation the server asks for passes through unchanged.
 pub async fn relay(paths: &Paths) -> anyhow::Result<()> {
     #[cfg(unix)]
-    let stream = connect_unix(&paths.socket())
-        .await
-        .map_err(|error| anyhow::anyhow!("couldn't reach the running whatsapp-mcp: {error}"))?;
+    let stream = {
+        let path = paths.socket();
+        paths::prepare_socket_dir(&path)?;
+        connect_unix(&path)
+            .await
+            .map_err(|error| anyhow::anyhow!("couldn't reach the running whatsapp-mcp: {error}"))?
+    };
     #[cfg(windows)]
     let stream = connect_pipe(&pipe_name(paths.root()))
         .await
@@ -100,6 +106,7 @@ fn admit_or_stop(sessions: &std::sync::Arc<Sessions>) -> Option<RelayGuard> {
 
 #[cfg(unix)]
 fn bind_unix(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    paths::prepare_socket_dir(path)?;
     socket_path_ok(path)?;
     // The lock is held, so no live process is listening. A leftover file is from a crash.
     match std::fs::remove_file(path) {
@@ -114,15 +121,14 @@ fn bind_unix(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
 
 #[cfg(unix)]
 fn socket_path_ok(path: &Path) -> anyhow::Result<()> {
-    // `sun_path` is 108 bytes on Linux and 104 on macOS, including the trailing NUL.
-    let limit = if cfg!(target_os = "macos") { 103 } else { 107 };
-    let len = path.as_os_str().len();
-    if len >= limit {
-        anyhow::bail!(
-            "the data directory path is too long for a Unix socket ({len} bytes; keep it under {limit})"
-        );
+    if paths::unix_socket_fits(path) {
+        return Ok(());
     }
-    Ok(())
+    let len = path.as_os_str().len();
+    let limit = paths::unix_socket_limit();
+    anyhow::bail!(
+        "the socket path is too long for a Unix socket ({len} bytes; keep it under {limit})"
+    );
 }
 
 #[cfg(unix)]
@@ -273,18 +279,8 @@ async fn connect_pipe(
 /// don't share a pipe.
 #[cfg(windows)]
 fn pipe_name(root: &Path) -> String {
-    let hash = fnv64(root.as_os_str().as_encoded_bytes());
+    let hash = crate::paths::fnv64(root.as_os_str().as_encoded_bytes());
     format!(r"\\.\pipe\whatsapp-mcp-{hash:016x}")
-}
-
-#[cfg(windows)]
-fn fnv64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// `serve_session` needs the trait in scope. Re-exported use keeps the call generic.

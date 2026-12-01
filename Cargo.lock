@@ -3381,6 +3381,7 @@ dependencies = [
  "qrcode",
  "reqwest",
  "rmcp",
+ "rustix",
  "rustls",
  "schemars",
  "serde",

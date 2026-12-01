@@ -30,6 +30,10 @@ mod store;
 mod tools;
 mod wa;
 
+#[cfg(unix)]
+#[doc(hidden)]
+pub use paths::socket_path;
+
 #[cfg(test)]
 mod confirm_tests;
 

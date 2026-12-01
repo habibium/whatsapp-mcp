@@ -191,8 +191,12 @@ async fn finish_logout(
 fn remove_socket(paths: &Paths) {
     #[cfg(unix)]
     {
-        // The lock is held, so this file is not a live listener.
-        let _ = std::fs::remove_file(paths.socket());
+        let path = paths.socket();
+        // The lock is held, so this file is not a live listener. Skip a private directory
+        // another user planted; unlinking through it would remove their file.
+        if crate::paths::prepare_socket_dir(&path).is_ok() {
+            let _ = std::fs::remove_file(path);
+        }
     }
     #[cfg(not(unix))]
     {

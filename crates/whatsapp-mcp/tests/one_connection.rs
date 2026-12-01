@@ -197,12 +197,20 @@ fn config_uses_the_home_override() {
     }
 }
 
+/// The socket the binary will bind. A long data directory uses the short private path.
+#[cfg(unix)]
+fn listen_socket(home: &std::path::Path) -> PathBuf {
+    whatsapp_mcp::socket_path(home).unwrap()
+}
+
 #[test]
 fn one_connection_relays_until_the_second_closes() {
     let home = Home::new("one");
     // A Unix socket file survives a crash. A Windows named pipe does not, so there is nothing to plant.
     #[cfg(unix)]
-    std::fs::write(home.0.join("instance.sock"), b"stale").unwrap();
+    let socket = listen_socket(&home.0);
+    #[cfg(unix)]
+    std::fs::write(&socket, b"stale").unwrap();
     let mut first = App::spawn(&home);
     handshake(&mut first);
     let mut second = App::spawn(&home);
@@ -222,15 +230,14 @@ fn one_connection_relays_until_the_second_closes() {
     wait_until_dead(&mut first);
     wait_until_dead(&mut second);
     #[cfg(unix)]
-    assert!(
-        !home.0.join("instance.sock").exists(),
-        "a clean exit left the socket file behind"
-    );
+    assert!(!socket.exists(), "a clean exit left the socket file behind");
 }
 
 #[test]
 fn a_holder_exits_when_its_stdin_closes() {
     let home = Home::new("exit");
+    #[cfg(unix)]
+    let socket = listen_socket(&home.0);
     let mut holder = App::spawn(&home);
     handshake(&mut holder);
     let started = Instant::now();
@@ -242,10 +249,7 @@ fn a_holder_exits_when_its_stdin_closes() {
         started.elapsed()
     );
     #[cfg(unix)]
-    assert!(
-        !home.0.join("instance.sock").exists(),
-        "a clean exit left the socket file behind"
-    );
+    assert!(!socket.exists(), "a clean exit left the socket file behind");
 }
 
 fn wait_until_dead(app: &mut App) {
