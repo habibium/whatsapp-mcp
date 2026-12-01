@@ -164,7 +164,7 @@ Most apps take the same JSON as Claude Desktop and Cursor: a command, and no arg
 
 A tool whose lharries column says same has the name and the inputs from [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp). `send_message`, `send_file` and `send_audio_message` keep those inputs and accept more. Leaving the extra fields out works as before.
 
-A tool that changes WhatsApp asks you to confirm, unless sending is allowed. A destructive one still asks. `send_presence` does not ask. `get_status` works before you link. The others tell you to run `whatsapp-mcp login`.
+A tool that changes WhatsApp asks you to confirm, unless sending is allowed. Blocking, unblocking, promoting and demoting always ask. A destructive action stays off until you allow it, and then it still asks. `send_presence` does not ask. `get_status` works before you link. The others tell you to run `whatsapp-mcp login`.
 
 | Tool | lharries | What it does |
 | --- | --- | --- |
@@ -189,10 +189,15 @@ A tool that changes WhatsApp asks you to confirm, unless sending is allowed. A d
 | `list_groups` | new | The groups you are in. |
 | `get_group_info` | new | A group's name, description, members, admins and settings, and the invite link when you are an admin. |
 | `create_group` | new | Creates a group and adds the phone numbers you give. |
-| `update_group` | new | Changes a group's name, description or picture. The picture is a JPEG on this computer. |
+| `update_group` | new | Changes a group's name, description or picture. The picture can be a JPEG, PNG, WebP, GIF, BMP or HEIC file on this computer. It is cropped to a square and sent as a JPEG, at most 640 by 640. |
 | `add_participants` | new | Adds phone numbers to a group. |
 | `remove_participants` | new | Removes phone numbers from a group. Destructive. |
+| `promote_admins` | new | Makes phone numbers admins of a group. Always asks. |
+| `demote_admins` | new | Takes admin away from phone numbers in a group. Destructive. Always asks. |
 | `leave_group` | new | Leaves a group. Destructive. |
+| `block_contact` | new | Blocks a phone number or jid. Destructive. Always asks. |
+| `unblock_contact` | new | Unblocks a phone number or jid. Always asks. |
+| `get_blocklist` | new | People this account has blocked, with a saved name when there is one. Does not ask, and is not rate limited. |
 | `get_profile` | new | Your name, about text and profile picture URL. |
 | `set_status_text` | new | Sets your about text, up to 139 characters. |
 | `send_presence` | new | Shows typing, recording or paused in a chat. This does not ask you, and it is not rate limited. |
@@ -234,19 +239,25 @@ If whatsapp-mcp is already running, a second start attaches to it, and flags on 
 
 ### Destructive actions
 
-Three actions stay off until you set `destructive = true` or start the holding process with `--allow-destructive`:
+Five actions stay off until you set `destructive = true` or start the holding process with `--allow-destructive`:
 
 - deleting a message for everyone
 - removing people from a group
 - leaving a group
+- blocking a contact
+- taking admin away from someone in a group
 
-They still ask you to confirm, even when sending is allowed. An app that can't ask is refused, because these can't be undone. Deleting a message only on this account is an ordinary send: it asks unless sending is allowed, and it does not need this switch. `logout` is separate. It always asks in the terminal, or you pass `--yes`.
+They still ask you to confirm, even when sending is allowed. An app that can't ask is refused. Deleting for everyone, removing someone, and leaving a group can't be undone.
+
+Unblocking a contact and promoting someone to admin always ask as well. Sending being allowed does not skip that question, and these two do not use the `destructive` switch.
+
+Deleting a message only on this account is an ordinary send: it asks unless sending is allowed, and it does not need this switch. `logout` is separate. It always asks in the terminal, or you pass `--yes`.
 
 Showing typing or recording does not ask, and it is not counted below.
 
 ### Rate limits
 
-At most 30 sends a minute and 1,000 a day, with a gap of 1 to 3 seconds between them. The gap is random and it is not a setting. The limit counts messages, files, voice notes, reactions, edits, deletes, read receipts, polls, locations, contact cards, group changes and a new about text. Reading is not counted, and neither is typing or recording.
+At most 30 sends a minute and 1,000 a day, with a gap of 1 to 3 seconds between them. The gap is random and it is not a setting. The limit counts messages, files, voice notes, reactions, edits, deletes, read receipts, polls, locations, contact cards, group changes, blocking, unblocking, promoting, demoting and a new about text. Reading is not counted, and neither is typing or recording.
 
 Both limits are settings in `config.toml`. `max_sends_per_minute` will not go above 60: a higher number is stored as 60. A limit of 0 means nothing of that kind can go out. When a limit is used up, the tool says when the next one can go out.
 
@@ -287,7 +298,7 @@ What changes:
 | --- | --- | --- |
 | `send` | `"confirm"` | `"confirm"` asks before each send. `"allow"` sends without asking. `"off"` refuses every send. |
 | `allow_send_to` | `[]` | Chats that skip confirmation while `send` is `"confirm"`. Phone numbers or group ids. |
-| `destructive` | `false` | Allows deleting for everyone, removing people from a group, and leaving a group. Those still ask. |
+| `destructive` | `false` | Allows deleting for everyone, removing people from a group, leaving a group, blocking a contact, and taking admin away. Those still ask. |
 | `history_days` | `365` | How far back a new link asks the phone for history. A number up to 3650, or `"all"`. |
 | `max_sends_per_minute` | `30` | Sends in a rolling minute. Values above 60 are stored as 60. |
 | `max_sends_per_day` | `1000` | Sends in a rolling day. |

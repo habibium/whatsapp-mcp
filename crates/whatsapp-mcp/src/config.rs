@@ -75,7 +75,7 @@ pub struct Config {
     pub send: SendMode,
     /// Numbers or group ids a send may target. Empty means none listed.
     pub allow_send_to: Vec<String>,
-    /// Whether tools that delete or clear chats are available.
+    /// Whether destructive actions are available. They always ask.
     pub destructive: bool,
     /// How far back a new link asks the phone for history.
     pub history_days: HistoryDays,
