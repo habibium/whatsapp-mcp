@@ -157,6 +157,8 @@ fn fit(image: &DynamicImage) -> DynamicImage {
 }
 
 fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>, PictureError> {
+    // A flat colour from ffmpeg gets Huffman tables of one AC symbol, and
+    // WhatsApp answers 406. This encoder writes the standard tables.
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
         .encode_image(image)
@@ -213,6 +215,113 @@ mod tests {
         assert_eq!(image.width(), 16, "the short side, not scaled up");
         let mid = image.width() / 2;
         near(image.get_pixel(mid, mid), [0, 255, 0]);
+        assert_sent_jpeg(jpeg);
+    }
+
+    /// Baseline SOF0, three 1×1 components, and full AC Huffman tables.
+    fn assert_sent_jpeg(jpeg: &[u8]) {
+        let shape = jpeg_shape(jpeg);
+        assert_eq!(shape.sof, 0xC0, "baseline, not progressive");
+        assert_eq!(shape.components, vec![(1, 1), (1, 1), (1, 1)]);
+        assert!(
+            shape.ac_symbols.len() >= 2 && shape.ac_symbols.iter().all(|count| *count > 16),
+            "standard Huffman tables, not a one-symbol table: {:?}",
+            shape.ac_symbols
+        );
+    }
+
+    struct JpegShape {
+        sof: u8,
+        width: u32,
+        height: u32,
+        components: Vec<(u8, u8)>,
+        ac_symbols: Vec<u16>,
+    }
+
+    fn jpeg_shape(bytes: &[u8]) -> JpegShape {
+        let mut index = 2;
+        let mut sof = 0;
+        let mut width = 0;
+        let mut height = 0;
+        let mut components = Vec::new();
+        let mut ac_symbols = Vec::new();
+        while index + 3 < bytes.len() {
+            if bytes[index] != 0xFF {
+                break;
+            }
+            while index < bytes.len() && bytes[index] == 0xFF {
+                index += 1;
+            }
+            if index >= bytes.len() {
+                break;
+            }
+            let marker = bytes[index];
+            index += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if index + 1 >= bytes.len() {
+                break;
+            }
+            let length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+            if length < 2 || index + length > bytes.len() {
+                break;
+            }
+            let body = &bytes[index + 2..index + length];
+            if marker == 0xC0 || marker == 0xC2 {
+                sof = marker;
+                height = u32::from(u16::from_be_bytes([body[1], body[2]]));
+                width = u32::from(u16::from_be_bytes([body[3], body[4]]));
+                let count = usize::from(body[5]);
+                components = (0..count)
+                    .map(|component| {
+                        let sampling = body[6 + component * 3 + 1];
+                        (sampling >> 4, sampling & 0x0F)
+                    })
+                    .collect();
+            }
+            if marker == 0xC4 {
+                let mut offset = 0;
+                while offset + 16 < body.len() {
+                    let class = body[offset] >> 4;
+                    let symbols: u16 = body[offset + 1..offset + 17]
+                        .iter()
+                        .map(|count| u16::from(*count))
+                        .sum();
+                    if class == 1 {
+                        ac_symbols.push(symbols);
+                    }
+                    offset += 17 + usize::from(symbols);
+                }
+            }
+            index += length;
+        }
+        JpegShape {
+            sof,
+            width,
+            height,
+            components,
+            ac_symbols,
+        }
+    }
+
+    #[test]
+    fn a_flat_jpeg_whatsapp_refused_is_sent_as_a_normal_baseline_jpeg() {
+        let original = include_bytes!("../fixtures/flat-group.jpg");
+        let before = jpeg_shape(original);
+        assert_eq!((before.width, before.height), (640, 640));
+        assert!(
+            before.ac_symbols.iter().any(|count| *count <= 1),
+            "the fixture is the flat file, with a one-symbol AC table"
+        );
+        let sent = prepare(original).unwrap();
+        assert_ne!(sent.as_slice(), original.as_slice());
+        let after = jpeg_shape(&sent);
+        assert_eq!((after.width, after.height), (640, 640));
+        assert_sent_jpeg(&sent);
     }
 
     #[test]

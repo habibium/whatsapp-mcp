@@ -694,6 +694,14 @@ async fn update_group_turns_a_png_into_a_jpeg_and_refuses_other_files() {
         assert_ne!(result.is_error, Some(true), "{result:?}");
         let picture = recorder.picture().expect("the prepared JPEG");
         assert!(picture.starts_with(&[0xFF, 0xD8, 0xFF]), "{picture:?}");
+        assert!(
+            picture.windows(2).any(|marker| marker == [0xFF, 0xC0]),
+            "the picture sent to WhatsApp is a baseline JPEG"
+        );
+        assert!(
+            !picture.windows(2).any(|marker| marker == [0xFF, 0xC2]),
+            "the picture sent to WhatsApp is not progressive"
+        );
         let decoded = image::load_from_memory(&picture).unwrap();
         assert_eq!(decoded.width(), decoded.height());
         assert!(decoded.width() <= 640);
