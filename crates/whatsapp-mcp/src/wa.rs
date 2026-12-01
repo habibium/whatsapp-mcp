@@ -17,6 +17,10 @@ use whatsapp_rust::{
     MemberAddMode, MessageId, MessageRef, PreviousDescription, ProfilePictureRequest,
     ProfilePictureTarget, ProfilePictureType, TextStatusExpiry,
     prelude::{Client, Jid, Server},
+    usync::{
+        UsyncContext, UsyncMode, UsyncOutcome, UsyncProtocol, UsyncProtocolResult, UsyncQuery,
+        UsyncUser, UsyncUserResult,
+    },
     wacore::types::message::AddressingMode,
 };
 
@@ -1285,15 +1289,7 @@ async fn profile(client: &Client) -> Result<Outcome, ActError> {
             picture_url: None,
         }));
     };
-    let about = timeout(
-        REQUEST_LIMIT,
-        client.contacts().get_user_info(std::slice::from_ref(&own)),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|info| info.get(&own).and_then(|info| info.status.clone()))
-    .filter(|text| !text.trim().is_empty());
+    let about = about_of(client, &own).await;
     let picture_url = timeout(
         REQUEST_LIMIT,
         client.pictures().lookup(ProfilePictureRequest::new(
@@ -1323,6 +1319,80 @@ async fn set_status(client: &Client, text: String) -> Result<Outcome, ActError> 
     })
     .await?;
     Ok(Outcome::Done("Updated the about text.".to_owned()))
+}
+
+fn filled(text: Option<&str>) -> Option<String> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// The phone's About is `text_status`. The older status field stays empty once
+/// About is set from the phone, so it is only the fallback.
+fn text_status_of(user: &UsyncUserResult) -> Option<String> {
+    user.protocols.iter().find_map(|protocol| {
+        let UsyncProtocolResult::TextStatus(UsyncOutcome::Value(status)) = protocol else {
+            return None;
+        };
+        filled(status.text.as_deref())
+    })
+}
+
+fn legacy_status_of(user: &UsyncUserResult) -> Option<String> {
+    user.protocols.iter().find_map(|protocol| {
+        let UsyncProtocolResult::Status(UsyncOutcome::Value(status)) = protocol else {
+            return None;
+        };
+        filled(status.status.as_deref())
+    })
+}
+
+fn about_from(users: &[UsyncUserResult]) -> Option<String> {
+    users
+        .iter()
+        .find_map(text_status_of)
+        .or_else(|| users.iter().find_map(legacy_status_of))
+}
+
+async fn about_of(client: &Client, own: &Jid) -> Option<String> {
+    match usync_about(client, own).await {
+        Ok(text) => text,
+        Err(()) => legacy_about(client, own).await,
+    }
+}
+
+async fn usync_about(client: &Client, own: &Jid) -> Result<Option<String>, ()> {
+    let mut users = vec![UsyncUser::from_jid(own.to_non_ad())];
+    if let Some(lid) = client.lid() {
+        let lid = lid.to_non_ad();
+        if &lid != own {
+            users.push(UsyncUser::from_jid(lid));
+        }
+    }
+    let query = UsyncQuery::new(
+        UsyncMode::Full,
+        UsyncContext::Interactive,
+        vec![UsyncProtocol::TextStatus, UsyncProtocol::Status],
+        users,
+    )
+    .map_err(|_| ())?;
+    let response = timeout(REQUEST_LIMIT, client.query_usync(query))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    Ok(about_from(&response.users))
+}
+
+async fn legacy_about(client: &Client, own: &Jid) -> Option<String> {
+    timeout(
+        REQUEST_LIMIT,
+        client.contacts().get_user_info(std::slice::from_ref(own)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|info| info.get(own).and_then(|info| info.status.clone()))
+    .filter(|text| !text.trim().is_empty())
 }
 
 fn parse_jid(raw: &str) -> Result<Jid, ActError> {
@@ -1395,6 +1465,47 @@ mod tests {
             format!(
                 "Updated the name. WhatsApp didn't accept the description ({detail}). The picture was not changed. Check get_status, then try again."
             )
+        );
+    }
+
+    fn user_result(protocol: &str) -> whatsapp_rust::usync::UsyncUserResult {
+        serde_json::from_str(&format!(r#"{{"protocols":[{protocol}]}}"#)).unwrap()
+    }
+
+    fn text_status(text: &str) -> String {
+        format!(
+            r#"{{"type":"text_status","data":{{"type":"value","data":{{"text":{text},"emoji":null,"ephemeral_duration_seconds":null,"last_update_time":null}}}}}}"#
+        )
+    }
+
+    fn legacy_status(text: &str) -> String {
+        format!(
+            r#"{{"type":"status","data":{{"type":"value","data":{{"status":{text},"timestamp":null}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn the_about_text_comes_from_text_status_and_falls_back_to_the_old_status() {
+        let text = serde_json::to_string("At the office").unwrap();
+        assert_eq!(
+            about_from(std::slice::from_ref(&user_result(&text_status(&text)))).as_deref(),
+            Some("At the office")
+        );
+        let blank = serde_json::to_string("  ").unwrap();
+        let old = serde_json::to_string("Legacy").unwrap();
+        let preferred = format!("{},{}", text_status(&text), legacy_status(&old));
+        assert_eq!(
+            about_from(std::slice::from_ref(&user_result(&preferred))).as_deref(),
+            Some("At the office")
+        );
+        let both = format!("{},{}", text_status(&blank), legacy_status(&old));
+        assert_eq!(
+            about_from(std::slice::from_ref(&user_result(&both))).as_deref(),
+            Some("Legacy")
+        );
+        assert_eq!(
+            about_from(std::slice::from_ref(&user_result(&text_status(&blank)))).as_deref(),
+            None
         );
     }
 }
