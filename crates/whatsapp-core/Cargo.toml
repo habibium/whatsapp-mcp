@@ -22,6 +22,8 @@ whatsapp-rust = { version = "0.8.0", default-features = false, features = ["toki
 schemars = { version = "1", optional = true }
 sqlx = { version = "0.9", optional = true, default-features = false, features = ["derive", "postgres"] }
 utoipa = { version = "5", optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+heifer = { version = "0.10.1", default-features = false }
 
 [features]
 schemars = ["dep:schemars"]
@@ -30,6 +32,7 @@ utoipa = ["dep:utoipa"]
 
 [dev-dependencies]
 flate2 = "1"
+heifer = { version = "0.10.1", default-features = false, features = ["encoder"] }
 serde_json = "1"
 
 [lints]
