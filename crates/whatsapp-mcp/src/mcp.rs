@@ -627,7 +627,7 @@ impl McpServer {
 
     /// One group's details.
     #[tool(
-        description = "Get a group's name, description, members with names and numbers, admins, settings, and the invite link when the user is an admin."
+        description = "Get a group's name, description, members with names and numbers, admins, settings, and the invite link when the user is an admin. invite_link_reason is set when that link could not be fetched."
     )]
     async fn get_group_info(
         &self,

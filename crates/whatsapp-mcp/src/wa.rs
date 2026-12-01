@@ -297,6 +297,8 @@ pub struct GroupFacts {
     pub who_can_add: Option<String>,
     /// The invite link, when the user is an admin.
     pub invite_link: Option<String>,
+    /// Why the invite link is missing, when asking for it failed.
+    pub invite_link_reason: Option<String>,
 }
 
 /// The user's own profile.
@@ -533,6 +535,7 @@ impl Sender for Recorder {
                     approval_to_join: false,
                     who_can_add: None,
                     invite_link: None,
+                    invite_link_reason: None,
                 })),
                 Op::Send { to, body, .. } => Ok(Outcome::Sent(Delivery {
                     chat: chat_of_recipient(&to),
@@ -893,13 +896,16 @@ async fn group_info(client: &Client, jid: &str) -> Result<Outcome, ActError> {
         .groups()
         .resolve_participant_addresses(&mut meta)
         .await;
-    let invite_link = if user_is_admin(client, &meta) {
-        timeout(REQUEST_LIMIT, client.groups().get_invite_link(&jid, false))
-            .await
-            .ok()
-            .and_then(Result::ok)
+    let (invite_link, invite_link_reason) = if user_is_admin(client, &meta) {
+        let fetched =
+            match timeout(REQUEST_LIMIT, client.groups().get_invite_link(&jid, false)).await {
+                Ok(Ok(link)) => Ok(link),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("WhatsApp didn't answer.".to_owned()),
+            };
+        invite_link_result(fetched)
     } else {
-        None
+        (None, None)
     };
     let members = meta
         .participants
@@ -928,18 +934,52 @@ async fn group_info(client: &Client, jid: &str) -> Result<Outcome, ActError> {
             MemberAddMode::AllMemberAdd => "anyone".to_owned(),
         }),
         invite_link,
+        invite_link_reason,
     }))
+}
+
+fn invite_link_result(
+    fetched: Result<String, impl std::fmt::Display>,
+) -> (Option<String>, Option<String>) {
+    match fetched {
+        Ok(link) => (Some(link), None),
+        Err(error) => (None, Some(note_refusal(error))),
+    }
+}
+
+// Members are device 0. The account jid carries its companion device, and a
+// member may be a phone jid, a lid, or both.
+fn same_person(left: &Jid, right: &Jid) -> bool {
+    left.user == right.user && left.server == right.server
+}
+
+fn jid_is_account(jid: &Jid, pn: Option<&Jid>, lid: Option<&Jid>) -> bool {
+    pn.is_some_and(|own| same_person(jid, own)) || lid.is_some_and(|own| same_person(jid, own))
+}
+
+fn account_is_admin(
+    pn: Option<&Jid>,
+    lid: Option<&Jid>,
+    participants: &[whatsapp_rust::GroupParticipant],
+) -> bool {
+    participants.iter().any(|member| {
+        member.is_admin()
+            && (jid_is_account(&member.jid, pn, lid)
+                || member
+                    .phone_number
+                    .as_ref()
+                    .is_some_and(|phone| jid_is_account(phone, pn, lid))
+                || member
+                    .lid
+                    .as_ref()
+                    .is_some_and(|member_lid| jid_is_account(member_lid, pn, lid)))
+    })
 }
 
 fn user_is_admin(client: &Client, meta: &whatsapp_rust::GroupMetadata) -> bool {
     let pn = client.pn();
     let lid = client.lid();
-    meta.participants.iter().any(|member| {
-        member.is_admin()
-            && (pn.as_ref() == Some(&member.jid)
-                || lid.as_ref() == Some(&member.jid)
-                || member.phone_number.as_ref() == pn.as_ref())
-    })
+    account_is_admin(pn.as_ref(), lid.as_ref(), &meta.participants)
 }
 
 async fn create_group(
@@ -1671,5 +1711,72 @@ mod tests {
                 ]
             })
         );
+    }
+
+    fn admin(jid: Jid) -> whatsapp_rust::GroupParticipant {
+        let mut member = whatsapp_rust::GroupParticipant::new(jid);
+        member.participant_type = whatsapp_rust::ParticipantType::Admin;
+        member
+    }
+
+    #[test]
+    fn an_admin_matches_across_a_phone_jid_and_a_lid_ignoring_the_device() {
+        let pn = Jid::pn("15555550100").with_device(44);
+        let lid = Jid::lid("100000000000001").with_device(44);
+        let mut as_lid = admin(Jid::lid("100000000000001"));
+        assert!(account_is_admin(
+            Some(&pn),
+            Some(&lid),
+            std::slice::from_ref(&as_lid)
+        ));
+
+        let mut as_phone = admin(Jid::pn("15555550100"));
+        assert!(account_is_admin(
+            Some(&pn),
+            None,
+            std::slice::from_ref(&as_phone)
+        ));
+
+        as_lid.jid = Jid::lid("999");
+        as_lid.phone_number = Some(Jid::pn("15555550100"));
+        assert!(account_is_admin(
+            Some(&pn),
+            Some(&lid),
+            std::slice::from_ref(&as_lid)
+        ));
+
+        as_phone.jid = Jid::pn("15555550199");
+        as_phone.lid = Some(Jid::lid("100000000000001"));
+        as_phone.participant_type = whatsapp_rust::ParticipantType::SuperAdmin;
+        assert!(account_is_admin(
+            None,
+            Some(&lid),
+            std::slice::from_ref(&as_phone)
+        ));
+
+        let member = whatsapp_rust::GroupParticipant::new(Jid::lid("100000000000001"));
+        assert!(!account_is_admin(
+            Some(&pn),
+            Some(&lid),
+            std::slice::from_ref(&member)
+        ));
+        let stranger = admin(Jid::lid("100000000000002"));
+        assert!(!account_is_admin(
+            Some(&pn),
+            Some(&lid),
+            std::slice::from_ref(&stranger)
+        ));
+    }
+
+    #[test]
+    fn a_failed_invite_link_stays_null_and_keeps_the_reason() {
+        let (link, reason) = invite_link_result(Ok::<String, &str>(
+            "https://chat.whatsapp.com/abc".to_owned(),
+        ));
+        assert_eq!(link.as_deref(), Some("https://chat.whatsapp.com/abc"));
+        assert_eq!(reason, None);
+        let (link, reason) = invite_link_result(Err("code=403, text=forbidden"));
+        assert_eq!(link, None);
+        assert_eq!(reason.as_deref(), Some("code=403, text=forbidden"));
     }
 }

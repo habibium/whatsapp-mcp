@@ -329,6 +329,8 @@ pub struct GroupReport {
     pub who_can_add: Option<String>,
     /// The invite link, when the user is an admin.
     pub invite_link: Option<String>,
+    /// Why the invite link is missing, when asking for it failed.
+    pub invite_link_reason: Option<String>,
 }
 
 /// A group member.
@@ -950,6 +952,7 @@ impl Act<'_> {
             approval_to_join: group.approval_to_join,
             who_can_add: group.who_can_add,
             invite_link: group.invite_link,
+            invite_link_reason: group.invite_link_reason,
         })
     }
 

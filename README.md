@@ -187,7 +187,7 @@ A tool that changes WhatsApp asks you to confirm, unless sending is allowed. Blo
 | `delete_message` | new | Deletes a message on this account. `for_everyone` true deletes it for everyone, and that is destructive. |
 | `mark_as_read` | new | Sends read receipts for a chat, or for one message. Listing or searching messages does not send them. |
 | `list_groups` | new | The groups you are in. |
-| `get_group_info` | new | A group's name, description, members, admins and settings, and the invite link when you are an admin. |
+| `get_group_info` | new | A group's name, description, members, admins and settings, and the invite link when you are an admin. If the link cannot be fetched, it is empty and `invite_link_reason` says why. |
 | `create_group` | new | Creates a group and adds the phone numbers you give. |
 | `update_group` | new | Changes a group's name, description or picture. The picture can be a JPEG, PNG, WebP, GIF, BMP or HEIC file on this computer. It is cropped to a square and sent as a JPEG, at most 640 by 640. |
 | `add_participants` | new | Adds phone numbers to a group. |
