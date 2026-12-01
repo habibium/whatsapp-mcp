@@ -15,13 +15,13 @@ use whatsapp_core::{
 use whatsapp_rust::{
     ChatActivity, GroupCreateOptions, GroupDescription, GroupParticipantOptions, GroupSubject,
     MemberAddMode, MessageId, MessageRef, PreviousDescription, ProfilePictureRequest,
-    ProfilePictureTarget, ProfilePictureType, TextStatusExpiry,
+    ProfilePictureTarget, ProfilePictureType, TextStatusExpiry, mex_operation,
     prelude::{Client, Jid, Server},
     usync::{
         UsyncContext, UsyncMode, UsyncOutcome, UsyncProtocol, UsyncProtocolResult, UsyncQuery,
         UsyncUser, UsyncUserResult,
     },
-    wacore::types::message::AddressingMode,
+    wacore::{iq::mex_operations::fetch_text_status_list, types::message::AddressingMode},
 };
 
 use crate::client::{self, LinkState, LinkWait};
@@ -1327,8 +1327,6 @@ fn filled(text: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The phone's About is `text_status`. The older status field stays empty once
-/// About is set from the phone, so it is only the fallback.
 fn text_status_of(user: &UsyncUserResult) -> Option<String> {
     user.protocols.iter().find_map(|protocol| {
         let UsyncProtocolResult::TextStatus(UsyncOutcome::Value(status)) = protocol else {
@@ -1355,10 +1353,65 @@ fn about_from(users: &[UsyncUserResult]) -> Option<String> {
 }
 
 async fn about_of(client: &Client, own: &Jid) -> Option<String> {
-    match usync_about(client, own).await {
-        Ok(text) => text,
-        Err(()) => legacy_about(client, own).await,
+    if let Some(text) = mex_about(client, own).await {
+        return Some(text);
     }
+    match usync_about(client, own).await {
+        Ok(Some(text)) => Some(text),
+        Ok(None) | Err(()) => legacy_about(client, own).await,
+    }
+}
+
+// A null last_update_time asks for the current text. WhatsApp Web sends the
+// same shape for `WAWebMexFetchTextStatusListJobQuery`.
+fn text_status_variables(jids: &[String]) -> serde_json::Value {
+    serde_json::json!({
+        "input": jids
+            .iter()
+            .map(|jid| serde_json::json!({ "jid": jid, "last_update_time": null }))
+            .collect::<Vec<_>>()
+    })
+}
+
+fn about_from_text_status_list(data: &serde_json::Value) -> Option<String> {
+    data.get("xwa2_text_status_list")?
+        .as_array()?
+        .iter()
+        .find_map(|item| filled(item.get("text").and_then(serde_json::Value::as_str)))
+}
+
+async fn mex_about(client: &Client, own: &Jid) -> Option<String> {
+    let mut jids = vec![own.to_non_ad().to_string()];
+    if let Some(lid) = client.lid() {
+        let lid = lid.to_non_ad().to_string();
+        if !jids.contains(&lid) {
+            jids.push(lid);
+        }
+    }
+    let variables = text_status_variables(&jids);
+    let response = match timeout(
+        REQUEST_LIMIT,
+        client
+            .mex()
+            .execute(mex_operation!(fetch_text_status_list).raw_request(&variables)),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!("couldn't read the about text: {error}");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("couldn't read the about text: WhatsApp didn't answer");
+            return None;
+        }
+    };
+    let Some(data) = response.data.as_ref() else {
+        tracing::debug!("the text status list had no data");
+        return None;
+    };
+    about_from_text_status_list(data)
 }
 
 async fn usync_about(client: &Client, own: &Jid) -> Result<Option<String>, ()> {
@@ -1369,30 +1422,67 @@ async fn usync_about(client: &Client, own: &Jid) -> Result<Option<String>, ()> {
             users.push(UsyncUser::from_jid(lid));
         }
     }
+    // `ephemeral_duration_sec="-1"` is not a u64, so asking for `text_status`
+    // makes the parser drop the status text in the same reply.
     let query = UsyncQuery::new(
-        UsyncMode::Full,
+        UsyncMode::Query,
         UsyncContext::Interactive,
-        vec![UsyncProtocol::TextStatus, UsyncProtocol::Status],
+        vec![UsyncProtocol::Status],
         users,
     )
-    .map_err(|_| ())?;
-    let response = timeout(REQUEST_LIMIT, client.query_usync(query))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+    .map_err(|error| {
+        tracing::warn!("couldn't read the about text: {error}");
+    })?;
+    let response = match timeout(REQUEST_LIMIT, client.query_usync(query)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!("couldn't read the about text: {error}");
+            return Err(());
+        }
+        Err(_) => {
+            tracing::warn!("couldn't read the about text: WhatsApp didn't answer");
+            return Err(());
+        }
+    };
     Ok(about_from(&response.users))
 }
 
+fn about_for_jid<'a>(
+    own: &Jid,
+    rows: impl IntoIterator<Item = (&'a Jid, Option<&'a str>)>,
+) -> Option<String> {
+    let own = own.to_non_ad();
+    rows.into_iter().find_map(|(jid, status)| {
+        let jid = jid.to_non_ad();
+        (jid.user == own.user && jid.server == own.server)
+            .then(|| filled(status))
+            .flatten()
+    })
+}
+
 async fn legacy_about(client: &Client, own: &Jid) -> Option<String> {
-    timeout(
+    let info = match timeout(
         REQUEST_LIMIT,
         client.contacts().get_user_info(std::slice::from_ref(own)),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|info| info.get(own).and_then(|info| info.status.clone()))
-    .filter(|text| !text.trim().is_empty())
+    {
+        Ok(Ok(info)) => info,
+        Ok(Err(error)) => {
+            tracing::warn!("couldn't read the about text: {error}");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("couldn't read the about text: WhatsApp didn't answer");
+            return None;
+        }
+    };
+    // The account jid includes its companion device. The reply is keyed by device 0.
+    about_for_jid(
+        own,
+        info.iter()
+            .map(|(jid, entry)| (jid, entry.status.as_deref())),
+    )
 }
 
 fn parse_jid(raw: &str) -> Result<Jid, ActError> {
@@ -1506,6 +1596,80 @@ mod tests {
         assert_eq!(
             about_from(std::slice::from_ref(&user_result(&text_status(&blank)))).as_deref(),
             None
+        );
+    }
+
+    #[test]
+    fn the_about_text_comes_from_the_text_status_list() {
+        let data = serde_json::json!({
+            "xwa2_text_status_list": [
+                {
+                    "jid": "15555550199@lid",
+                    "text": "  ",
+                    "emoji": { "content": "👋" },
+                    "ephemeral_duration_sec": "-1",
+                    "last_update_time": 1
+                },
+                {
+                    "jid": "15555550100@s.whatsapp.net",
+                    "text": " At the office ",
+                    "last_update_time": 2
+                }
+            ]
+        });
+        assert_eq!(
+            about_from_text_status_list(&data).as_deref(),
+            Some("At the office")
+        );
+        let empty = serde_json::json!({ "xwa2_text_status_list": [] });
+        assert_eq!(about_from_text_status_list(&empty), None);
+        let missing = serde_json::json!({});
+        assert_eq!(about_from_text_status_list(&missing), None);
+        let blank = serde_json::json!({
+            "xwa2_text_status_list": [
+                { "jid": "15555550100@s.whatsapp.net", "text": " " }
+            ]
+        });
+        assert_eq!(about_from_text_status_list(&blank), None);
+    }
+
+    #[test]
+    fn the_about_text_matches_the_account_without_its_device() {
+        let own = Jid::pn("15555550100").with_device(44);
+        let stored = Jid::pn("15555550100");
+        let other = Jid::pn("15555550199");
+        assert_eq!(
+            about_for_jid(
+                &own,
+                [
+                    (&stored, Some("At the office")),
+                    (&other, Some("Elsewhere"))
+                ]
+            )
+            .as_deref(),
+            Some("At the office")
+        );
+        assert_eq!(
+            about_for_jid(&own, [(&stored, Some("  "))]).as_deref(),
+            None
+        );
+        assert_eq!(
+            about_for_jid(&own, [(&other, Some("Elsewhere"))]).as_deref(),
+            None
+        );
+
+        let asked = text_status_variables(&[
+            "15555550100@s.whatsapp.net".to_owned(),
+            "15555550199@lid".to_owned(),
+        ]);
+        assert_eq!(
+            asked,
+            serde_json::json!({
+                "input": [
+                    { "jid": "15555550100@s.whatsapp.net", "last_update_time": null },
+                    { "jid": "15555550199@lid", "last_update_time": null }
+                ]
+            })
         );
     }
 }
