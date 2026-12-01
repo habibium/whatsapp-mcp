@@ -659,7 +659,7 @@ impl McpServer {
     /// Updates a group.
     #[tool(
         output_schema = send_schema(),
-        description = "Change a group's name, description, or picture. picture is a JPEG file on this computer. Sending asks the user to confirm unless it is allowed."
+        description = "Change a group's name, description, or picture. picture is a JPEG, PNG, WebP, GIF, BMP, or HEIC file on this computer. It is cropped to a square and sent as a JPEG, at most 640 by 640. Sending asks the user to confirm unless it is allowed."
     )]
     async fn update_group(
         &self,

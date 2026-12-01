@@ -235,7 +235,7 @@ pub struct UpdateGroup {
     /// A new description. Empty clears it.
     #[serde(default)]
     pub description: Option<String>,
-    /// A JPEG on this computer.
+    /// A JPEG, PNG, WebP, GIF, BMP, or HEIC file on this computer.
     #[serde(default)]
     pub picture: Option<String>,
 }
@@ -953,7 +953,7 @@ impl Act<'_> {
     /// Changes a group's name, description, or picture.
     ///
     /// # Errors
-    /// The gate refused it, the picture isn't a JPEG, or WhatsApp didn't take it.
+    /// The gate refused it, the picture can't be read, or WhatsApp didn't take it.
     pub async fn update_group(&self, input: UpdateGroup) -> Result<SendReport, ToolFail> {
         if input.name.is_none() && input.description.is_none() && input.picture.is_none() {
             return Err(sentence(
@@ -975,10 +975,13 @@ impl Act<'_> {
         let picture = match input.picture {
             Some(path) => {
                 let loaded = load_path(Path::new(&path))?;
-                if !loaded.bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    return Err(sentence("The group picture has to be a JPEG."));
-                }
-                Some(loaded.bytes)
+                let bytes = loaded.bytes;
+                let jpeg =
+                    tokio::task::spawn_blocking(move || whatsapp_core::picture::prepare(&bytes))
+                        .await
+                        .map_err(|_| sentence("Couldn't read that picture."))?
+                        .map_err(|error| sentence(error.to_string()))?;
+                Some(jpeg)
             }
             None => None,
         };

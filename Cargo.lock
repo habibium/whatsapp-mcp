@@ -3535,6 +3535,7 @@ dependencies = [
  "flate2",
  "fs4",
  "getrandom 0.2.17",
+ "image",
  "libsqlite3-sys",
  "qrcode",
  "reqwest",

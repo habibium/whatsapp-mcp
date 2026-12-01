@@ -325,9 +325,19 @@ fn asked(response: CallToolResponse) -> (String, String, String) {
 }
 
 fn retry(key: &str, state: &str, action: &str, arguments: JsonObject) -> CallToolRequestParams {
+    retry_tool("send_message", key, state, action, arguments)
+}
+
+fn retry_tool(
+    tool: &'static str,
+    key: &str,
+    state: &str,
+    action: &str,
+    arguments: JsonObject,
+) -> CallToolRequestParams {
     let mut responses = InputResponses::new();
     responses.insert(key.to_owned(), serde_json::json!({ "action": action }));
-    CallToolRequestParams::new("send_message")
+    CallToolRequestParams::new(tool)
         .with_arguments(arguments)
         .with_input_responses(responses)
         .with_request_state(state.to_owned())
@@ -631,4 +641,86 @@ async fn allow_sends_without_asking_a_2026_client() {
     })
     .await;
     done.expect("the allowed send tripped the timeout");
+}
+
+#[tokio::test]
+async fn update_group_turns_a_png_into_a_jpeg_and_refuses_other_files() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (session, recorder) = Session::open(Modern, modern(), Config::default()).await;
+        let png = session.temp.root.join("group.png");
+        let stripe = image::RgbImage::from_fn(8, 4, |x, _| {
+            if x < 2 {
+                image::Rgb([255, 0, 0])
+            } else if x < 6 {
+                image::Rgb([0, 180, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        stripe.save(&png).unwrap();
+        let mut arguments = JsonObject::new();
+        arguments.insert(
+            "jid".to_owned(),
+            serde_json::json!("120363000000000000@g.us"),
+        );
+        arguments.insert(
+            "picture".to_owned(),
+            serde_json::json!(png.to_string_lossy()),
+        );
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("update_group").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, prompt, state) = asked(first);
+        assert!(prompt.contains("Update the group"), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "update_group",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let picture = recorder.picture().expect("the prepared JPEG");
+        assert!(picture.starts_with(&[0xFF, 0xD8, 0xFF]), "{picture:?}");
+        let decoded = image::load_from_memory(&picture).unwrap();
+        assert_eq!(decoded.width(), decoded.height());
+        assert!(decoded.width() <= 640);
+
+        let notes = session.temp.root.join("notes.txt");
+        std::fs::write(&notes, b"hello").unwrap();
+        let mut bad = JsonObject::new();
+        bad.insert(
+            "jid".to_owned(),
+            serde_json::json!("120363000000000000@g.us"),
+        );
+        bad.insert(
+            "picture".to_owned(),
+            serde_json::json!(notes.to_string_lossy()),
+        );
+        let refused = complete(
+            session
+                .client
+                .call_tool_once(CallToolRequestParams::new("update_group").with_arguments(bad))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = error_text(&refused);
+        assert!(text.contains("isn't a picture"), "{text}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the group picture confirmation tripped the timeout");
 }

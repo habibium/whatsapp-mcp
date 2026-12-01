@@ -423,6 +423,7 @@ impl Sender for Disconnected {
 #[cfg(test)]
 pub struct Recorder {
     calls: std::sync::atomic::AtomicU32,
+    picture: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 #[cfg(test)]
@@ -432,7 +433,14 @@ impl Recorder {
     pub const fn new() -> Self {
         Self {
             calls: std::sync::atomic::AtomicU32::new(0),
+            picture: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The JPEG from the last `update_group`, when it had one.
+    #[must_use]
+    pub fn picture(&self) -> Option<Vec<u8>> {
+        self.picture.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// How many actions it was asked to perform.
@@ -446,21 +454,28 @@ impl Recorder {
 impl Sender for Recorder {
     fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Op::UpdateGroup {
+            picture: Some(bytes),
+            ..
+        } = &op
+            && let Ok(mut slot) = self.picture.lock()
+        {
+            *slot = Some(bytes.clone());
+        }
         Box::pin(async move {
-            let (chat, text) = match op {
-                Op::Send { to, body, .. } => (chat_of_recipient(&to), body),
-                _ => (Chat::Number("8801700000001".to_owned()), String::new()),
-            };
-            Ok(Outcome::Sent(Delivery {
-                chat,
-                message_id: "M1".to_owned(),
-                text,
-                mentions: Vec::new(),
-                kind: Kind::Text,
-                file_name: None,
-                media: None,
-                reply_to: None,
-            }))
+            match op {
+                Op::Send { to, body, .. } => Ok(Outcome::Sent(Delivery {
+                    chat: chat_of_recipient(&to),
+                    message_id: "M1".to_owned(),
+                    text: body,
+                    mentions: Vec::new(),
+                    kind: Kind::Text,
+                    file_name: None,
+                    media: None,
+                    reply_to: None,
+                })),
+                _ => Ok(Outcome::Done("Done.".to_owned())),
+            }
         })
     }
 }
