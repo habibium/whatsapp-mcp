@@ -205,6 +205,25 @@ pub fn file_prompt(
     prompt
 }
 
+/// The dialog for a location. The name and address are included when they were given.
+#[must_use]
+pub fn location_prompt(
+    chat: &str,
+    latitude: f64,
+    longitude: f64,
+    name: Option<&str>,
+    address: Option<&str>,
+) -> String {
+    let mut prompt = format!("Send this location to {chat}?\n\n{latitude}, {longitude}");
+    for line in [name, address] {
+        if let Some(line) = line.map(str::trim).filter(|line| !line.is_empty()) {
+            prompt.push('\n');
+            prompt.push_str(line);
+        }
+    }
+    prompt
+}
+
 /// The dialog for a voice note.
 #[must_use]
 pub fn voice_prompt(chat: &str, name: &str, mime: &str, size: &str) -> String {
@@ -545,6 +564,24 @@ mod tests {
         assert_eq!(
             chat_label(None, Some("8801700000001"), false),
             "8801700000001"
+        );
+        assert_eq!(
+            location_prompt("Ada (8801700000001)", 23.81, 90.41, None, None),
+            "Send this location to Ada (8801700000001)?\n\n23.81, 90.41"
+        );
+        assert_eq!(
+            location_prompt(
+                "Ada (8801700000001)",
+                23.81,
+                90.41,
+                Some("  Dhaka  "),
+                Some("12 Road")
+            ),
+            "Send this location to Ada (8801700000001)?\n\n23.81, 90.41\nDhaka\n12 Road"
+        );
+        assert_eq!(
+            location_prompt("Ada (8801700000001)", 23.81, 90.41, Some("   "), Some("")),
+            "Send this location to Ada (8801700000001)?\n\n23.81, 90.41"
         );
         assert_eq!(chat_label(Some("Weekend"), None, true), "Weekend");
         assert_eq!(

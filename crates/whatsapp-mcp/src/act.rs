@@ -808,9 +808,12 @@ impl Act<'_> {
         }
         let target = parse_recipient(&input.recipient)?;
         let label = self.label(&target).await?;
-        let prompt = format!(
-            "Send this location to {label}?\n\n{}, {}",
-            input.latitude, input.longitude
+        let prompt = gate::location_prompt(
+            &label,
+            input.latitude,
+            input.longitude,
+            input.name.as_deref(),
+            input.address.as_deref(),
         );
         let outcome = self
             .go(
