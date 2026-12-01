@@ -534,9 +534,17 @@ fn chat_of_recipient(to: &Recipient) -> Chat {
     }
 }
 
+fn note_refusal(error: impl std::fmt::Display) -> String {
+    let detail = error.to_string();
+    tracing::warn!("{detail}");
+    detail
+}
+
 fn refused(error: impl std::fmt::Display) -> ActError {
-    tracing::debug!("{error}");
-    ActError::Say("WhatsApp didn't accept that. Check get_status, then try again.".to_owned())
+    let detail = note_refusal(error);
+    ActError::Say(format!(
+        "WhatsApp didn't accept that ({detail}). Check get_status, then try again."
+    ))
 }
 
 fn unanswered() -> ActError {
@@ -931,6 +939,97 @@ async fn create_group(
     )))
 }
 
+#[derive(Debug)]
+enum DescriptionChange {
+    Set(GroupDescription),
+    Clear,
+}
+
+#[derive(Debug)]
+struct PreparedGroup {
+    name: Option<GroupSubject>,
+    description: Option<DescriptionChange>,
+    picture: Option<Vec<u8>>,
+}
+
+enum GroupStep {
+    Name(GroupSubject),
+    Description(DescriptionChange),
+    Picture(Vec<u8>),
+}
+
+enum StepFault {
+    Unanswered,
+    Refused(String),
+}
+
+/// Checks the name, description and picture before any of them is sent.
+fn prepare_group_edit(
+    name: Option<String>,
+    description: Option<String>,
+    picture: Option<Vec<u8>>,
+) -> Result<PreparedGroup, ActError> {
+    let name = name
+        .map(|name| {
+            GroupSubject::new(name)
+                .map_err(|_| ActError::Say("That name is too long for a group.".to_owned()))
+        })
+        .transpose()?;
+    let description = description
+        .map(|description| {
+            if description.is_empty() {
+                Ok(DescriptionChange::Clear)
+            } else {
+                GroupDescription::new(description)
+                    .map(DescriptionChange::Set)
+                    .map_err(|_| ActError::Say("That description is too long.".to_owned()))
+            }
+        })
+        .transpose()?;
+    Ok(PreparedGroup {
+        name,
+        description,
+        picture,
+    })
+}
+
+fn join_words(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What to tell the agent when a later part of a group edit fails at WhatsApp.
+fn group_change_error(applied: &[&str], failed: &str, skipped: &[&str], detail: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::new();
+    if !applied.is_empty() {
+        let _ = write!(text, "Updated the {}. ", join_words(applied));
+    }
+    let _ = write!(text, "WhatsApp didn't accept the {failed} ({detail}).");
+    if !skipped.is_empty() {
+        let verb = if skipped.len() == 1 { "was" } else { "were" };
+        let _ = write!(text, " The {} {verb} not changed.", join_words(skipped));
+    }
+    text.push_str(" Check get_status, then try again.");
+    text
+}
+
+async fn attempt<F>(work: F) -> Result<(), StepFault>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    match timeout(REQUEST_LIMIT, work).await {
+        Err(_) => Err(StepFault::Unanswered),
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(detail)) => Err(StepFault::Refused(detail)),
+    }
+}
+
 async fn update_group(
     client: &Client,
     jid: String,
@@ -939,45 +1038,69 @@ async fn update_group(
     picture: Option<Vec<u8>>,
 ) -> Result<Outcome, ActError> {
     let jid = parse_jid(&jid)?;
-    if let Some(name) = name {
-        let subject = GroupSubject::new(name)
-            .map_err(|_| ActError::Say("That name is too long for a group.".to_owned()))?;
-        limited(REQUEST_LIMIT, async {
-            client
-                .groups()
-                .set_subject(&jid, subject)
-                .await
-                .map_err(refused)
-        })
-        .await?;
+    let prepared = prepare_group_edit(name, description, picture)?;
+    let mut steps = Vec::new();
+    if let Some(name) = prepared.name {
+        steps.push(("name", GroupStep::Name(name)));
     }
-    if let Some(description) = description {
-        let description = if description.is_empty() {
-            None
-        } else {
-            Some(
-                GroupDescription::new(description)
-                    .map_err(|_| ActError::Say("That description is too long.".to_owned()))?,
-            )
+    if let Some(description) = prepared.description {
+        steps.push(("description", GroupStep::Description(description)));
+    }
+    if let Some(picture) = prepared.picture {
+        steps.push(("picture", GroupStep::Picture(picture)));
+    }
+    let labels: Vec<&str> = steps.iter().map(|(label, _)| *label).collect();
+    let mut applied = Vec::new();
+    for (index, (label, step)) in steps.into_iter().enumerate() {
+        let result = match step {
+            GroupStep::Name(subject) => {
+                attempt(async {
+                    client
+                        .groups()
+                        .set_subject(&jid, subject)
+                        .await
+                        .map_err(note_refusal)
+                })
+                .await
+            }
+            GroupStep::Description(change) => {
+                let description = match change {
+                    DescriptionChange::Set(description) => Some(description),
+                    DescriptionChange::Clear => None,
+                };
+                attempt(async {
+                    client
+                        .groups()
+                        .set_description(&jid, description, PreviousDescription::Resolve)
+                        .await
+                        .map_err(note_refusal)
+                })
+                .await
+            }
+            GroupStep::Picture(picture) => {
+                attempt(async {
+                    client
+                        .groups()
+                        .set_profile_picture(&jid, picture)
+                        .await
+                        .map(|_| ())
+                        .map_err(note_refusal)
+                })
+                .await
+            }
         };
-        limited(REQUEST_LIMIT, async {
-            client
-                .groups()
-                .set_description(&jid, description, PreviousDescription::Resolve)
-                .await
-                .map_err(refused)
-        })
-        .await?;
-    }
-    if let Some(picture) = picture {
-        limited(REQUEST_LIMIT, async {
-            client
-                .groups()
-                .set_profile_picture(&jid, picture)
-                .await
-                .map_err(refused)
-        })
-        .await?;
+        match result {
+            Ok(()) => applied.push(label),
+            Err(StepFault::Unanswered) => return Err(unanswered()),
+            Err(StepFault::Refused(detail)) => {
+                return Err(ActError::Say(group_change_error(
+                    &applied,
+                    label,
+                    &labels[index + 1..],
+                    &detail,
+                )));
+            }
+        }
     }
     Ok(Outcome::Done("Updated the group.".to_owned()))
 }
@@ -1181,4 +1304,73 @@ async fn set_status(client: &Client, text: String) -> Result<Outcome, ActError> 
 fn parse_jid(raw: &str) -> Result<Jid, ActError> {
     raw.parse()
         .map_err(|_| ActError::Say("That isn't a phone number or a group jid.".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_keeps_the_sentence_and_names_the_whatsapp_error() {
+        let ActError::Say(text) = refused(
+            "received a server error response: code=406, text=not-acceptable, class=None, backoff=None",
+        ) else {
+            panic!("a refusal is a sentence");
+        };
+        assert!(text.starts_with("WhatsApp didn't accept that ("), "{text}");
+        assert!(text.contains("code=406"), "{text}");
+        assert!(text.contains("not-acceptable"), "{text}");
+        assert!(
+            text.ends_with("). Check get_status, then try again."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_group_edit_is_rejected_before_any_part_would_be_sent() {
+        let err = prepare_group_edit(Some("x".repeat(101)), Some("Fine".to_owned()), None)
+            .expect_err("a name past WhatsApp's limit");
+        let ActError::Say(text) = err else {
+            panic!("a bad name is a sentence");
+        };
+        assert_eq!(text, "That name is too long for a group.");
+
+        let err = prepare_group_edit(Some("Fine".to_owned()), Some("y".repeat(2049)), None)
+            .expect_err("a description past WhatsApp's limit");
+        let ActError::Say(text) = err else {
+            panic!("a bad description is a sentence");
+        };
+        assert_eq!(text, "That description is too long.");
+
+        let prepared =
+            prepare_group_edit(Some("Fine".to_owned()), Some(String::new()), None).unwrap();
+        assert!(prepared.name.is_some());
+        assert!(matches!(
+            prepared.description,
+            Some(DescriptionChange::Clear)
+        ));
+    }
+
+    #[test]
+    fn a_partial_group_change_says_what_stuck_and_what_did_not() {
+        let detail = "received a server error response: code=406, text=not-acceptable";
+        assert_eq!(
+            group_change_error(&["name", "description"], "picture", &[], detail),
+            format!(
+                "Updated the name and description. WhatsApp didn't accept the picture ({detail}). Check get_status, then try again."
+            )
+        );
+        assert_eq!(
+            group_change_error(&[], "name", &["description", "picture"], detail),
+            format!(
+                "WhatsApp didn't accept the name ({detail}). The description and picture were not changed. Check get_status, then try again."
+            )
+        );
+        assert_eq!(
+            group_change_error(&["name"], "description", &["picture"], detail),
+            format!(
+                "Updated the name. WhatsApp didn't accept the description ({detail}). The picture was not changed. Check get_status, then try again."
+            )
+        );
+    }
 }
