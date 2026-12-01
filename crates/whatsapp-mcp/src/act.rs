@@ -256,6 +256,13 @@ pub struct LeaveGroup {
     pub jid: String,
 }
 
+/// `block_contact` and `unblock_contact`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlockContact {
+    /// A phone number or a jid.
+    pub jid: String,
+}
+
 /// `set_status_text`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StatusText {
@@ -1042,6 +1049,22 @@ impl Act<'_> {
         done(outcome)
     }
 
+    /// Blocks a contact. This always asks.
+    ///
+    /// # Errors
+    /// Destructive actions are off, the user declines, or WhatsApp didn't take it.
+    pub async fn block_contact(&self, input: BlockContact) -> Result<SendReport, ToolFail> {
+        self.set_blocked(input, true).await
+    }
+
+    /// Unblocks a contact. This always asks.
+    ///
+    /// # Errors
+    /// The user declines, or WhatsApp didn't take it.
+    pub async fn unblock_contact(&self, input: BlockContact) -> Result<SendReport, ToolFail> {
+        self.set_blocked(input, false).await
+    }
+
     /// The user's name, about text, and picture URL.
     ///
     /// # Errors
@@ -1116,6 +1139,46 @@ impl Act<'_> {
         };
         let outcome = self.go(class, &allow_key(&target), &prompt, op).await?;
         done(outcome)
+    }
+
+    async fn set_blocked(&self, input: BlockContact, block: bool) -> Result<SendReport, ToolFail> {
+        let contact = parse_person(&input.jid)?;
+        let label = self.contact_label(&contact).await?;
+        let (class, prompt, op) = if block {
+            (
+                Class::Destructive,
+                gate::block_prompt(&label),
+                Op::Block { who: contact.who() },
+            )
+        } else {
+            (
+                Class::Ask,
+                gate::unblock_prompt(&label),
+                Op::Unblock { who: contact.who() },
+            )
+        };
+        let outcome = self.go(class, &contact.who(), &prompt, op).await?;
+        done(outcome)
+    }
+
+    async fn contact_label(&self, contact: &ContactRef) -> Result<String, ToolFail> {
+        match contact {
+            ContactRef::Number(number) => self.label(&Target::Number(number.clone())).await,
+            ContactRef::Lid(jid) => {
+                let face = self
+                    .store
+                    .face(jid.clone(), None)
+                    .await
+                    .map_err(|_| store_failed())?;
+                let fallback = jid.trim_end_matches("@lid");
+                let number = face.number.unwrap_or_else(|| fallback.to_owned());
+                Ok(gate::chat_label(
+                    face.name.as_deref(),
+                    Some(number.as_str()),
+                    false,
+                ))
+            }
+        }
     }
 
     fn will_send(&self, class: Class, recipient: &str) -> Result<(), ToolFail> {
@@ -1483,6 +1546,44 @@ fn parse_recipient(raw: &str) -> Result<Target, ToolFail> {
     parse_chat(raw).map_err(|_| sentence("recipient is a phone number or a jid like 1203...@g.us."))
 }
 
+/// A contact a block tool can name. A group is refused before this exists.
+#[derive(Debug)]
+enum ContactRef {
+    Number(String),
+    Lid(String),
+}
+
+impl ContactRef {
+    fn who(&self) -> String {
+        match self {
+            Self::Number(number) | Self::Lid(number) => number.clone(),
+        }
+    }
+}
+
+fn parse_person(raw: &str) -> Result<ContactRef, ToolFail> {
+    let raw = raw.trim();
+    if raw.ends_with("@g.us") || raw.ends_with("@broadcast") || raw.ends_with("@newsletter") {
+        return Err(sentence(
+            "Give a phone number or a contact jid, not a group.",
+        ));
+    }
+    if let Some(id) = raw.strip_suffix("@lid") {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(sentence(
+                "That isn't a contact jid. It looks like 123...@lid.",
+            ));
+        }
+        return Ok(ContactRef::Lid(format!("{id}@lid")));
+    }
+    match parse_chat(raw)? {
+        Target::Number(number) => Ok(ContactRef::Number(number)),
+        Target::Group(_) => Err(sentence(
+            "Give a phone number or a contact jid, not a group.",
+        )),
+    }
+}
+
 fn parse_chat(raw: &str) -> Result<Target, ToolFail> {
     let raw = raw.trim();
     if let Some(id) = raw.strip_suffix("@g.us") {
@@ -1760,5 +1861,25 @@ mod tests {
         assert!(check_emoji("👍").is_ok());
         assert!(check_emoji("ok").is_err());
         assert!(check_emoji("👍 x").is_err());
+    }
+
+    #[test]
+    fn a_block_target_is_a_phone_or_a_lid_and_not_a_group() {
+        assert!(matches!(
+            parse_person("8801700000001").unwrap(),
+            ContactRef::Number(number) if number == "8801700000001"
+        ));
+        assert!(matches!(
+            parse_person("8801700000001@s.whatsapp.net").unwrap(),
+            ContactRef::Number(number) if number == "8801700000001"
+        ));
+        assert!(matches!(
+            parse_person("15551230000@lid").unwrap(),
+            ContactRef::Lid(jid) if jid == "15551230000@lid"
+        ));
+        let ToolFail::Sentence(group) = parse_person("120363000000000000@g.us").unwrap_err() else {
+            panic!("a group should be a sentence");
+        };
+        assert!(group.contains("not a group"), "{group}");
     }
 }

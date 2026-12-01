@@ -1,8 +1,9 @@
 //! The one check before anything is sent or changed.
 //!
 //! Off refuses. Confirm asks, unless the chat is listed or sending is allowed. A client that
-//! cannot ask never gets an unconfirmed send. Destructive actions stay off until allowed, and
-//! then they still ask. Rate limits are counted by the caller, in the database.
+//! cannot ask never gets an unconfirmed send. Some actions always ask, even when sending is
+//! allowed. Destructive actions stay off until allowed, and then they still ask. Rate limits
+//! are counted by the caller, in the database.
 
 use std::{
     cmp::Ordering,
@@ -25,12 +26,14 @@ pub const ALREADY_USED: &str = "That confirmation was already used, so nothing w
 const MINUTE: TimeDelta = TimeDelta::seconds(60);
 const DAY: TimeDelta = TimeDelta::hours(24);
 
-/// Whether the action is an ordinary send or one that cannot be undone.
+/// Whether the action is an ordinary send, one that always asks, or a destructive one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     /// A message, reaction, edit, or other change the send switch covers.
     Send,
-    /// Deleting for everyone, removing someone, or leaving a group.
+    /// Always asks. `send = "allow"` and `allow_send_to` do not skip it.
+    Ask,
+    /// Deleting for everyone, removing someone, leaving a group, or blocking a contact.
     Destructive,
 }
 
@@ -55,7 +58,7 @@ pub struct Policy<'a> {
     pub allow: &'a [String],
     /// The phone number or jid this action is for. Empty when it isn't a chat.
     pub recipient: &'a str,
-    /// Send, or destructive.
+    /// Send, ask, or destructive.
     pub class: Class,
     /// The client can show a confirmation dialog.
     pub can_ask: bool,
@@ -102,6 +105,12 @@ pub fn screen(policy: &Policy<'_>) -> Verdict {
         }
         return Verdict::Ask;
     }
+    if policy.class == Class::Ask {
+        if !policy.can_ask {
+            return Verdict::Stop(must_confirm());
+        }
+        return Verdict::Ask;
+    }
     if policy.mode == SendMode::Allow || listed(policy.allow, policy.recipient) {
         return Verdict::Open;
     }
@@ -140,6 +149,25 @@ pub fn needs_confirmation(path: &str) -> String {
 #[must_use]
 pub fn destructive_needs_confirmation() -> String {
     "This can't be undone, and this app can't ask you to confirm it, so it wasn't done. Use an app that can ask.".to_owned()
+}
+
+/// An action that always asks, and the client cannot ask.
+#[must_use]
+pub fn must_confirm() -> String {
+    "This needs you to confirm it, and this app can't ask, so it wasn't done. Use an app that can ask."
+        .to_owned()
+}
+
+/// The dialog for blocking a contact.
+#[must_use]
+pub fn block_prompt(person: &str) -> String {
+    format!("Block {person}?\n\nThis blocks them.")
+}
+
+/// The dialog for unblocking a contact.
+#[must_use]
+pub fn unblock_prompt(person: &str) -> String {
+    format!("Unblock {person}?")
 }
 
 /// The dialog for a text message.
@@ -510,6 +538,33 @@ mod tests {
             "8801700000001"
         );
         assert_eq!(chat_label(Some("Weekend"), None, true), "Weekend");
+        assert_eq!(
+            block_prompt("Ada (8801700000001)"),
+            "Block Ada (8801700000001)?\n\nThis blocks them."
+        );
+        assert_eq!(
+            unblock_prompt("Ada (8801700000001)"),
+            "Unblock Ada (8801700000001)?"
+        );
+    }
+
+    #[test]
+    fn an_ask_action_always_asks_and_a_silent_client_is_refused() {
+        assert_eq!(
+            screen(&policy(SendMode::Allow, Class::Ask, true)),
+            Verdict::Ask
+        );
+        let mut listed = policy(SendMode::Confirm, Class::Ask, true);
+        let allow = vec!["8801700000001".to_owned()];
+        listed.allow = &allow;
+        assert_eq!(screen(&listed), Verdict::Ask);
+        let Verdict::Stop(message) = screen(&policy(SendMode::Allow, Class::Ask, false)) else {
+            panic!("a silent client should be refused");
+        };
+        assert!(message.contains("can't ask"), "{message}");
+        assert!(!message.contains("allow-send"), "{message}");
+        let off = screen(&policy(SendMode::Off, Class::Ask, true));
+        assert!(matches!(off, Verdict::Stop(message) if message.contains("Sending is off")));
     }
 
     #[test]

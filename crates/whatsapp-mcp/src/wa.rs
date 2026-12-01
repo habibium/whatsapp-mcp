@@ -185,6 +185,16 @@ pub enum Op {
         /// The group jid.
         jid: String,
     },
+    /// Block a contact. A phone number, or a `@lid` jid.
+    Block {
+        /// The phone number or lid jid.
+        who: String,
+    },
+    /// Unblock a contact. A phone number, or a `@lid` jid.
+    Unblock {
+        /// The phone number or lid jid.
+        who: String,
+    },
     /// The user's profile.
     Profile,
     /// The user's about text.
@@ -397,6 +407,8 @@ impl Live {
                 change_members(&client, jid, members, false).await
             }
             Op::LeaveGroup { jid } => leave_group(&client, jid).await,
+            Op::Block { who } => set_blocked(&client, who, true).await,
+            Op::Unblock { who } => set_blocked(&client, who, false).await,
             Op::Profile => profile(&client).await,
             Op::SetStatus { text } => set_status(&client, text).await,
         }
@@ -971,6 +983,48 @@ async fn change_members(
         "Removed them from the group."
     };
     Ok(Outcome::Done(message.to_owned()))
+}
+
+async fn set_blocked(client: &Client, who: String, block: bool) -> Result<Outcome, ActError> {
+    let jid = contact_jid(client, &who).await?;
+    limited(REQUEST_LIMIT, async {
+        let result = if block {
+            client.blocking().block(&jid).await
+        } else {
+            client.blocking().unblock(&jid).await
+        };
+        result.map_err(|error| block_refused(error, block))
+    })
+    .await?;
+    let message = if block {
+        "Blocked them."
+    } else {
+        "Unblocked them."
+    };
+    Ok(Outcome::Done(message.to_owned()))
+}
+
+fn block_refused(error: whatsapp_rust::BlockingError, block: bool) -> ActError {
+    if let whatsapp_rust::BlockingError::InvalidJid(_) = error {
+        let verb = if block { "block" } else { "unblock" };
+        return ActError::Say(format!(
+            "WhatsApp can't {verb} that contact yet. Open the chat once, then try again."
+        ));
+    }
+    refused(error)
+}
+
+async fn contact_jid(client: &Client, who: &str) -> Result<Jid, ActError> {
+    if who.ends_with("@lid") {
+        let jid = parse_jid(who)?;
+        if jid.is_lid() {
+            return Ok(jid);
+        }
+        return Err(ActError::Say(
+            "That isn't a contact jid. It looks like 123...@lid.".to_owned(),
+        ));
+    }
+    person(client, who).await
 }
 
 async fn leave_group(client: &Client, jid: String) -> Result<Outcome, ActError> {

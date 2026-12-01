@@ -724,3 +724,306 @@ async fn update_group_turns_a_png_into_a_jpeg_and_refuses_other_files() {
     .await;
     done.expect("the group picture confirmation tripped the timeout");
 }
+
+fn contact_args(jid: &str) -> JsonObject {
+    let mut arguments = JsonObject::new();
+    arguments.insert("jid".to_owned(), serde_json::json!(jid));
+    arguments
+}
+
+fn seed_ada(root: &std::path::Path) {
+    use diesel::{
+        Connection as _, RunQueryDsl as _, sql_query, sql_types::Text, sqlite::SqliteConnection,
+    };
+    let path = root.join("whatsapp.db");
+    let mut connection =
+        SqliteConnection::establish(path.to_str().expect("a utf-8 database path")).unwrap();
+    sql_query("INSERT INTO contacts (jid, phone_number, address_book_name) VALUES (?, ?, ?)")
+        .bind::<Text, _>(format!("{NUMBER}@s.whatsapp.net"))
+        .bind::<Text, _>(NUMBER)
+        .bind::<Text, _>("Ada")
+        .execute(&mut connection)
+        .unwrap();
+}
+
+fn allowed_destructive() -> Config {
+    Config {
+        send: SendMode::Allow,
+        destructive: true,
+        allow_send_to: vec![NUMBER.to_owned()],
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn block_contact_asks_even_when_sending_is_allowed_and_a_replay_is_refused() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let (session, recorder) = Session::open(Modern, modern(), allowed_destructive()).await;
+        seed_ada(&session.temp.root);
+        let arguments = contact_args(NUMBER);
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("block_contact").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, prompt, state) = asked(first);
+        assert!(prompt.contains("Block"), "{prompt}");
+        assert!(prompt.contains(&format!("Ada ({NUMBER})")), "{prompt}");
+        assert!(prompt.contains("This blocks them."), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+        let blocked = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "block_contact",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments.clone(),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(blocked.is_error, Some(true), "{blocked:?}");
+        assert_eq!(recorder.calls(), 1);
+        let replay = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "block_contact",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(replay.is_error, Some(true), "{replay:?}");
+        let text = error_text(&replay);
+        assert!(text.contains("already used"), "{text}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+    })
+    .await;
+    done.expect("the block confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_declined_block_does_nothing() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let (session, recorder) = Session::open(Modern, modern(), allowed_destructive()).await;
+        let arguments = contact_args(NUMBER);
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("block_contact").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, _, state) = asked(first);
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "block_contact",
+                    &key,
+                    &state,
+                    "decline",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("declined"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the declined block tripped the timeout");
+}
+
+#[tokio::test]
+async fn block_is_refused_when_destructive_is_off_or_the_client_cannot_ask() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let allowed = Config {
+            send: SendMode::Allow,
+            ..Config::default()
+        };
+        let (session, recorder) = Session::open(Modern, modern(), allowed).await;
+        let off = complete(
+            session
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("block_contact")
+                        .with_arguments(contact_args(NUMBER)),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(off.is_error, Some(true), "{off:?}");
+        let text = error_text(&off);
+        assert!(text.contains("turned off"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+
+        let (silent, recorder) = Session::open(ModernSilent, modern(), allowed_destructive()).await;
+        let refused = complete(
+            silent
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("block_contact")
+                        .with_arguments(contact_args(NUMBER)),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = error_text(&refused);
+        assert!(text.contains("can't ask"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(silent);
+    })
+    .await;
+    done.expect("the block refusals tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_forged_block_state_is_refused() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let (session, recorder) = Session::open(Modern, modern(), allowed_destructive()).await;
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "block_contact",
+                    "confirm",
+                    "forged",
+                    "accept",
+                    contact_args(NUMBER),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("isn't valid"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the forged block confirmation tripped the timeout");
+}
+
+#[tokio::test]
+async fn a_block_counts_toward_the_rate_limit() {
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let config = Config {
+            max_sends_per_minute: 0,
+            ..allowed_destructive()
+        };
+        let (session, recorder) = Session::open(Modern, modern(), config).await;
+        let arguments = contact_args(NUMBER);
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("block_contact").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, _, state) = asked(first);
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "block_contact",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("0 a minute"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(session);
+    })
+    .await;
+    done.expect("the rate-limited block tripped the timeout");
+}
+
+#[tokio::test]
+async fn unblock_contact_asks_even_when_sending_is_allowed() {
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        let config = Config {
+            send: SendMode::Allow,
+            allow_send_to: vec![NUMBER.to_owned()],
+            ..Config::default()
+        };
+        let (session, recorder) = Session::open(Modern, modern(), config).await;
+        seed_ada(&session.temp.root);
+        let arguments = contact_args(NUMBER);
+        let first = session
+            .client
+            .call_tool_once(
+                CallToolRequestParams::new("unblock_contact").with_arguments(arguments.clone()),
+            )
+            .await
+            .unwrap();
+        let (key, prompt, state) = asked(first);
+        assert!(prompt.contains("Unblock"), "{prompt}");
+        assert!(prompt.contains(&format!("Ada ({NUMBER})")), "{prompt}");
+        assert_eq!(recorder.calls(), 0);
+        let result = complete(
+            session
+                .client
+                .call_tool_once(retry_tool(
+                    "unblock_contact",
+                    &key,
+                    &state,
+                    "accept",
+                    arguments,
+                ))
+                .await
+                .unwrap(),
+        );
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(recorder.calls(), 1);
+        drop(session);
+
+        let (silent, recorder) = Session::open(
+            ModernSilent,
+            modern(),
+            Config {
+                send: SendMode::Allow,
+                ..Config::default()
+            },
+        )
+        .await;
+        let refused = complete(
+            silent
+                .client
+                .call_tool_once(
+                    CallToolRequestParams::new("unblock_contact")
+                        .with_arguments(contact_args(NUMBER)),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = error_text(&refused);
+        assert!(text.contains("can't ask"), "{text}");
+        assert!(!text.contains("allow-send"), "{text}");
+        assert_eq!(recorder.calls(), 0);
+        drop(silent);
+    })
+    .await;
+    done.expect("the unblock confirmation tripped the timeout");
+}
