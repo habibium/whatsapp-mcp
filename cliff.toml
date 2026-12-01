@@ -9,7 +9,7 @@ body = """
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group | striptags | trim }}
 {% for commit in commits %}
-- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }} ({{ commit.id | truncate(length=7, end="") }})
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{% if commit.message is starting_with("whatsapp-") %}{{ commit.message }}{% else %}{{ commit.message | upper_first }}{% endif %} ({{ commit.id | truncate(length=7, end="") }})
 {%- endfor %}
 {% endfor %}
 """
