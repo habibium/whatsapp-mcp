@@ -352,6 +352,12 @@ whatsapp-mcp is running for an AI app or as `serve`; quit it and try again
 
 whatsapp-mcp runs on your computer. When the program isn't running, nothing is connected, and it doesn't schedule a message or give each agent its own permissions. For WhatsApp that stays connected around the clock, scheduled messages, and a separate permission for each agent with approvals in a web app, I run [Whatomato](https://whatomato.habibium.com). It uses `whatsapp-core`, the WhatsApp layer in this repo.
 
+## On Glama
+
+[![habibium/whatsapp-mcp MCP server](https://glama.ai/mcp/servers/habibium/whatsapp-mcp/badges/score.svg)](https://glama.ai/mcp/servers/habibium/whatsapp-mcp)
+
+The [Glama listing](https://glama.ai/mcp/servers/habibium/whatsapp-mcp) shows every tool and the server's quality score.
+
 ## Built with
 
 [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) talks to WhatsApp. `whatsapp-core`, in this repo, is the layer whatsapp-mcp and Whatomato share: messages, history, files and sending.
