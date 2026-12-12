@@ -139,5 +139,6 @@ jobs:
           persist-credentials: false
       - name: Update the formula
         env:
+          GH_TOKEN: ${{ github.token }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: bash packaging/update-tap.sh
