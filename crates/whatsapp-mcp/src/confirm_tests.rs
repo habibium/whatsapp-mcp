@@ -779,13 +779,21 @@ fn contact_args(jid: &str) -> JsonObject {
     arguments
 }
 
-fn seed_ada(root: &std::path::Path) {
-    use diesel::{
-        Connection as _, RunQueryDsl as _, sql_query, sql_types::Text, sqlite::SqliteConnection,
-    };
+/// The server may be writing, so wait for its lock instead of failing at once
+fn seed_connection(root: &std::path::Path) -> diesel::sqlite::SqliteConnection {
+    use diesel::{Connection as _, RunQueryDsl as _, sql_query, sqlite::SqliteConnection};
     let path = root.join("whatsapp.db");
     let mut connection =
         SqliteConnection::establish(path.to_str().expect("a utf-8 database path")).unwrap();
+    sql_query("PRAGMA busy_timeout = 5000")
+        .execute(&mut connection)
+        .unwrap();
+    connection
+}
+
+fn seed_ada(root: &std::path::Path) {
+    use diesel::{RunQueryDsl as _, sql_query, sql_types::Text};
+    let mut connection = seed_connection(root);
     sql_query("INSERT INTO contacts (jid, phone_number, address_book_name) VALUES (?, ?, ?)")
         .bind::<Text, _>(format!("{NUMBER}@s.whatsapp.net"))
         .bind::<Text, _>(NUMBER)
@@ -795,12 +803,8 @@ fn seed_ada(root: &std::path::Path) {
 }
 
 fn seed_weekend(root: &std::path::Path) {
-    use diesel::{
-        Connection as _, RunQueryDsl as _, sql_query, sql_types::Text, sqlite::SqliteConnection,
-    };
-    let path = root.join("whatsapp.db");
-    let mut connection =
-        SqliteConnection::establish(path.to_str().expect("a utf-8 database path")).unwrap();
+    use diesel::{RunQueryDsl as _, sql_query, sql_types::Text};
+    let mut connection = seed_connection(root);
     sql_query("INSERT INTO chats (jid, kind, name) VALUES (?, 'group', ?)")
         .bind::<Text, _>(GROUP)
         .bind::<Text, _>("Weekend")
