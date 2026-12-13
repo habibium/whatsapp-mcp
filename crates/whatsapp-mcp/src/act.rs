@@ -967,7 +967,7 @@ impl Act<'_> {
         let prompt = format!(
             "Create a group named {}?\n\n{}",
             input.name.trim(),
-            input.members.join("\n")
+            self.people_lines(&input.members).await?
         );
         let outcome = self
             .go(
@@ -1198,7 +1198,7 @@ impl Act<'_> {
         let class = if add { Class::Send } else { Class::Destructive };
         self.will_send(class, &allow_key(&target))?;
         let label = self.label(&target).await?;
-        let people = input.participants.join("\n");
+        let people = self.people_lines(&input.participants).await?;
         let (prompt, op) = if add {
             (
                 format!("Add these people to {label}?\n\n{people}"),
