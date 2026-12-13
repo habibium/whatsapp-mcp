@@ -7,11 +7,11 @@
     "url": "https://github.com/habibium/whatsapp-mcp",
     "source": "github"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/habibium/whatsapp-mcp/releases/download/v0.1.0/whatsapp-mcp-0.1.0.mcpb",
+      "identifier": "https://github.com/habibium/whatsapp-mcp/releases/download/v0.2.0/whatsapp-mcp-0.2.0.mcpb",
       "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "transport": {
         "type": "stdio"
