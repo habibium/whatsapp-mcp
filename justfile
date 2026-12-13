@@ -29,6 +29,8 @@ release version:
     python3 packaging/release.py set-version "$version"
     cargo +stable check --workspace --offline
     git-cliff --tag "v${version}" --output CHANGELOG.md
+    # the template leaves blank lines at the end
+    printf '%s\n' "$(cat CHANGELOG.md)" > CHANGELOG.md
     git add Cargo.toml Cargo.lock crates/whatsapp-mcp/Cargo.toml mcpb/manifest.json server.json CHANGELOG.md
     git commit -m "chore: release v${version}"
     git tag "v${version}"
