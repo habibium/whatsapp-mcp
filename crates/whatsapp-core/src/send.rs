@@ -2,24 +2,32 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
+    io::{self, Read},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{sync::oneshot, task::spawn_blocking, time::timeout};
 use whatsapp_rust::{
     MessageId, MessageRef, SendError, SendOptions, SendRequest, Server, UploadOptions,
+    bytes::Bytes,
+    download::MediaType,
+    futures::{StreamExt as _, stream::BoxStream},
     prelude::{Client, Jid, wa},
     protobuf::MessageField,
     wacore::{
         proto_helpers::{MessageBuilderExt, build_quote_context_with_info, build_reaction_message},
         types::message::AddressingMode,
+        upload::{EncryptedMediaInfo, MediaEncryptor, UploadSource},
     },
 };
 
 use crate::{
-    media::{FileKind, MediaRef, OutgoingFile, file_message, mark_voice_note},
+    media::{
+        FileData, FileKind, MediaRef, OutgoingFile, UploadedFile, file_message, mark_voice_note,
+    },
     message::Kind,
     tags,
 };
@@ -31,8 +39,10 @@ pub const EDIT_WINDOW: TimeDelta = TimeDelta::minutes(15);
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// From handing a message to the library to WhatsApp acknowledging it.
 const SEND_LIMIT: Duration = Duration::from_secs(20);
-/// Taking a file of up to 16 MB to WhatsApp's servers.
+/// Taking a small file to WhatsApp's servers. A larger one gets a second more for every
+/// [`UPLOAD_PACE`] bytes.
 const UPLOAD_LIMIT: Duration = Duration::from_secs(120);
+const UPLOAD_PACE: u64 = 256 * 1024;
 
 /// The message a reply quotes.
 #[derive(Debug)]
@@ -53,7 +63,28 @@ pub struct Extras {
     /// The numbers it tags, each written as `@number` in the body.
     pub mentions: Vec<String>,
     /// A picture or file the body is the caption of.
-    pub file: Option<OutgoingFile>,
+    pub file: Option<Attached>,
+}
+
+/// A message's picture or file.
+#[derive(Debug)]
+pub enum Attached {
+    /// Goes to WhatsApp's servers as the message does.
+    File(OutgoingFile),
+    /// Went there already, by [`upload_file`], so the message itself goes out at once.
+    Uploaded(Box<UploadedFile>),
+}
+
+impl From<OutgoingFile> for Attached {
+    fn from(file: OutgoingFile) -> Self {
+        Self::File(file)
+    }
+}
+
+impl From<UploadedFile> for Attached {
+    fn from(file: UploadedFile) -> Self {
+        Self::Uploaded(Box::new(file))
+    }
 }
 
 /// Where a message goes.
@@ -107,6 +138,9 @@ pub enum SendFailure {
     /// The picture or file was no longer kept.
     #[error("Its picture or file was no longer kept, so it wasn't sent")]
     FileGone,
+    /// The picture or file couldn't be read whole.
+    #[error("Its picture or file couldn't be read, so it wasn't sent")]
+    FileUnreadable,
     /// The message a reaction names is no longer kept.
     #[error("The message it reacts to is no longer kept, so it wasn't sent")]
     TargetGone,
@@ -122,7 +156,10 @@ impl SendFailure {
     /// Whether another try could work, and can't repeat a message that went out.
     #[must_use]
     pub const fn can_retry(&self) -> bool {
-        matches!(self, Self::Offline | Self::Unreachable | Self::Connecting)
+        matches!(
+            self,
+            Self::Offline | Self::Unreachable | Self::Connecting | Self::FileUnreadable
+        )
     }
 
     /// The refusal for a send the account can't take on: paused, stopped, or not linked.
@@ -363,36 +400,24 @@ async fn dispatch(
 
     // Before the acknowledgement is awaited, so a failed upload leaves nothing waiting for one
     let uploaded = match extras.file {
-        Some(file) => {
-            let upload = timeout(
-                UPLOAD_LIMIT,
-                client.upload(
-                    file.data.clone(),
-                    file.kind.media_type(),
-                    UploadOptions::new(),
-                ),
-            )
-            .await
-            .map_err(|_| SendFailure::Unreachable)?
-            .map_err(|_| SendFailure::Unreachable)?;
-            Some((file, upload))
-        }
+        Some(Attached::File(file)) => Some(upload_file(&client, file).await?),
+        Some(Attached::Uploaded(file)) => Some(*file),
         None => None,
     };
 
     let (text, mentions) = tagged(&client, &jid, body, extras.mentions).await;
     let kind = uploaded
         .as_ref()
-        .map_or(Kind::Text, |(file, _)| file.kind.into());
+        .map_or(Kind::Text, |file| file.kind.into());
     // Only a document carries its name to WhatsApp
     let file_name = uploaded
         .as_ref()
-        .filter(|(file, _)| file.kind == FileKind::Document)
-        .and_then(|(file, _)| file.file_name.clone());
+        .filter(|file| file.kind == FileKind::Document)
+        .and_then(|file| file.file_name.clone());
     let mut message = match uploaded {
-        Some((file, upload)) => {
+        Some(file) => {
             let context = reply_context(&jid, extras.quote, mentions.clone());
-            file_message(&file, upload, Some(text.clone()), context)
+            file_message(file, Some(text.clone()), context)
         }
         None if voice => return Err(SendFailure::Failed),
         None => text_message(&jid, text.clone(), extras.quote, mentions.clone()),
@@ -411,6 +436,130 @@ async fn dispatch(
         file_name,
         media,
     })
+}
+
+/// Takes a file to WhatsApp's servers, ready for a message to carry.
+///
+/// # Errors
+/// [`SendFailure::FileUnreadable`] when its bytes couldn't be read, or weren't as many as it said,
+/// [`SendFailure::Unreachable`] when WhatsApp didn't take it in time.
+pub async fn upload_file(client: &Client, file: OutgoingFile) -> Result<UploadedFile, SendFailure> {
+    let OutgoingFile {
+        kind,
+        mime_type,
+        file_name,
+        data,
+    } = file;
+    let media_type = kind.media_type();
+    let limit =
+        |length: u64| UPLOAD_LIMIT.saturating_add(Duration::from_secs(length / UPLOAD_PACE));
+    let uploading = match data {
+        FileData::Whole(data) => {
+            let limit = limit(data.len() as u64);
+            timeout(limit, client.upload(data, media_type, UploadOptions::new())).await
+        }
+        FileData::Parts { size, parts } => {
+            let (source, info) = encrypted(parts, size, media_type)
+                .await
+                .map_err(|_| SendFailure::FileUnreadable)?;
+            timeout(
+                limit(source.len()),
+                client.upload_stream(source, info, media_type),
+            )
+            .await
+        }
+    };
+    let upload = uploading
+        .map_err(|_| SendFailure::Unreachable)?
+        .map_err(|_| SendFailure::Unreachable)?;
+    Ok(UploadedFile {
+        kind,
+        mime_type,
+        file_name,
+        upload,
+    })
+}
+
+/// Encrypts `parts`, which must come to `size` bytes, into an unnamed temporary file.
+async fn encrypted(
+    mut parts: BoxStream<'static, io::Result<Bytes>>,
+    size: u64,
+    media_type: MediaType,
+) -> io::Result<(Ciphertext, EncryptedMediaInfo)> {
+    // What the library does itself for a file it holds whole
+    let sidecar = matches!(
+        media_type,
+        MediaType::Audio | MediaType::Ptt | MediaType::Video | MediaType::Gif
+    );
+    let mut encryptor =
+        MediaEncryptor::new_with_sidecar(media_type, sidecar).map_err(io::Error::other)?;
+    let mut out = spawn_blocking(tempfile::tempfile).await??;
+    let mut read = 0_u64;
+    while let Some(part) = parts.next().await {
+        let part = part?;
+        read = read.saturating_add(part.len() as u64);
+        if read > size {
+            return Err(io::Error::other("the file has more bytes than it said"));
+        }
+        (encryptor, out) = spawn_blocking(move || {
+            encryptor.update_to_writer(&part, &mut out)?;
+            io::Result::Ok((encryptor, out))
+        })
+        .await??;
+    }
+    if read != size {
+        return Err(io::Error::other("the file has fewer bytes than it said"));
+    }
+    spawn_blocking(move || {
+        let info = encryptor
+            .finalize_to_writer(&mut out)
+            .map_err(io::Error::other)?;
+        let length = out.metadata()?.len();
+        Ok((
+            Ciphertext {
+                file: Arc::new(out),
+                length,
+            },
+            info,
+        ))
+    })
+    .await?
+}
+
+/// An encrypted file on disk, which a retried upload reads again from any point.
+struct Ciphertext {
+    file: Arc<File>,
+    length: u64,
+}
+
+impl UploadSource for Ciphertext {
+    fn len(&self) -> u64 {
+        self.length
+    }
+
+    fn reader_from(&self, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(ReadAt {
+            file: Arc::clone(&self.file),
+            position: offset,
+        }))
+    }
+}
+
+/// Reads from its own place in a shared file, leaving the file's own position alone.
+struct ReadAt {
+    file: Arc<File>,
+    position: u64,
+}
+
+impl Read for ReadAt {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(&*self.file, buffer, self.position)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(&*self.file, buffer, self.position)?;
+        self.position += read as u64;
+        Ok(read)
+    }
 }
 
 /// Sends `message` and waits for WhatsApp to acknowledge it, giving its id.
@@ -658,10 +807,77 @@ pub fn same_number(number: &str, jid: &Jid, pn_jid: Option<&Jid>) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use whatsapp_rust::{futures::stream, wacore::download::DownloadUtils};
+
     use super::*;
 
     const ADA: &str = "8801700000001";
     const GROUP: &str = "120363000000000000@g.us";
+
+    fn sample(length: usize) -> Vec<u8> {
+        (0..=u8::MAX).cycle().take(length).collect()
+    }
+
+    /// Parts of an odd length, so none lines up with the cipher's blocks.
+    fn parts(data: &[u8]) -> BoxStream<'static, io::Result<Bytes>> {
+        let parts: Vec<_> = data
+            .chunks(70_001)
+            .map(|part| Ok(Bytes::copy_from_slice(part)))
+            .collect();
+        stream::iter(parts).boxed()
+    }
+
+    fn read_from(source: &Ciphertext, offset: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        source
+            .reader_from(offset)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_file_sent_in_parts_opens_as_it_was() {
+        let data = sample(300_007);
+        let size = data.len() as u64;
+        let (source, info) = encrypted(parts(&data), size, MediaType::Video)
+            .await
+            .unwrap();
+        assert_eq!(info.file_length, size);
+        assert!(info.streaming_sidecar.is_some());
+
+        let sealed = read_from(&source, 0);
+        assert_eq!(sealed.len() as u64, source.len());
+        let opened =
+            DownloadUtils::verify_and_decrypt(&sealed, &info.media_key, MediaType::Video).unwrap();
+        assert_eq!(opened, data);
+        // A resumed upload reads only the rest, and a second reader isn't moved by the first
+        assert_eq!(read_from(&source, 100_000), sealed[100_000..]);
+        assert_eq!(read_from(&source, 0), sealed);
+    }
+
+    #[tokio::test]
+    async fn a_file_with_more_or_fewer_bytes_than_it_said_isnt_sent() {
+        let data = sample(1000);
+        for size in [999, 1001] {
+            assert!(
+                encrypted(parts(&data), size, MediaType::Document)
+                    .await
+                    .is_err()
+            );
+        }
+        let (source, info) = encrypted(parts(&data), 1000, MediaType::Document)
+            .await
+            .unwrap();
+        assert!(info.streaming_sidecar.is_none());
+        let sealed = read_from(&source, 0);
+        assert_eq!(
+            DownloadUtils::verify_and_decrypt(&sealed, &info.media_key, MediaType::Document)
+                .unwrap(),
+            data
+        );
+    }
 
     #[test]
     fn a_reply_quotes_the_kept_message() {

@@ -1,12 +1,16 @@
 //! Pictures and files: what's kept to fetch a received one later, and the message that carries one
 //! being sent.
 
+use std::{fmt, io};
+
 use anyhow::{Context as _, anyhow};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use whatsapp_rust::{
     MediaRetryResult, MediaReuploadRequest, MessageId, MessageRef,
+    bytes::Bytes,
     download::{ClientDownloadError, DownloadLimits, MediaType},
+    futures::stream::BoxStream,
     prelude::{Client, Jid, wa},
     upload::UploadResponse,
     wacore::download::MediaDecryptionError,
@@ -14,9 +18,18 @@ use whatsapp_rust::{
 
 use crate::message::Kind;
 
-/// The largest file this layer will download or send. Base64 makes an opened one about a third
-/// larger in an answer.
+/// The largest received file this layer opens. Base64 makes one about a third larger in an answer.
 pub const FILE_MAX: usize = 16 * 1024 * 1024;
+
+/// The largest file that can be sent: WhatsApp's own limit for a document.
+pub const SEND_MAX: u64 = 2_000_000_000;
+
+/// WhatsApp takes a video of up to 64 MB everywhere, and up to 100 MB on a fast connection.
+const VIDEO_MAX: u64 = 64_000_000;
+
+/// WhatsApp doesn't publish a limit for a picture or audio, so these keep to the one it had for
+/// all media.
+const INLINE_MAX: u64 = FILE_MAX as u64;
 
 /// What WhatsApp needs to hand over a received file again: where it is and the key that opens it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +183,19 @@ impl FileKind {
         }
     }
 
+    /// As [`FileKind::of`], but a picture, video or audio too large to show in the chat goes as a
+    /// file to download.
+    #[must_use]
+    pub fn sized(mime_type: &str, size: u64) -> Self {
+        let kind = Self::of(mime_type);
+        let largest = match kind {
+            Self::Video => VIDEO_MAX,
+            Self::Image | Self::Audio => INLINE_MAX,
+            Self::Document => return kind,
+        };
+        if size > largest { Self::Document } else { kind }
+    }
+
     /// The kind as stored: `image`, `video`, `audio` or `document`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -204,8 +230,48 @@ impl From<FileKind> for Kind {
     }
 }
 
+/// The bytes of a file on its way out.
+pub enum FileData {
+    /// All of them.
+    Whole(Vec<u8>),
+    /// Read once, in order, so a large file never sits in memory whole.
+    Parts {
+        /// How many bytes `parts` gives. Any more or fewer fail the send.
+        size: u64,
+        /// The bytes, in parts of any length.
+        parts: BoxStream<'static, io::Result<Bytes>>,
+    },
+}
+
+impl FileData {
+    /// How many bytes the file has.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        match self {
+            Self::Whole(data) => data.len() as u64,
+            Self::Parts { size, .. } => *size,
+        }
+    }
+}
+
+impl From<Vec<u8>> for FileData {
+    fn from(data: Vec<u8>) -> Self {
+        Self::Whole(data)
+    }
+}
+
+impl fmt::Debug for FileData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Whole(_) => "Whole",
+            Self::Parts { .. } => "Parts",
+        };
+        f.debug_struct(name).field("size", &self.size()).finish()
+    }
+}
+
 /// A file on its way out.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct OutgoingFile {
     /// How it goes out.
     pub kind: FileKind,
@@ -214,7 +280,20 @@ pub struct OutgoingFile {
     /// Its name, for a document.
     pub file_name: Option<String>,
     /// The bytes to upload.
-    pub data: Vec<u8>,
+    pub data: FileData,
+}
+
+/// A file WhatsApp's servers hold, ready to go in a message.
+#[derive(Clone, Debug)]
+pub struct UploadedFile {
+    /// How it goes out.
+    pub kind: FileKind,
+    /// Its media type, as a browser would name it.
+    pub mime_type: String,
+    /// Its name, for a document.
+    pub file_name: Option<String>,
+    /// Where it is and the key that opens it.
+    pub upload: UploadResponse,
 }
 
 /// The message that carries an uploaded file.
@@ -222,11 +301,16 @@ pub struct OutgoingFile {
 /// A caption goes with a picture, video or file. A voice note or audio can't carry one.
 #[must_use]
 pub fn file_message(
-    file: &OutgoingFile,
-    upload: UploadResponse,
+    file: UploadedFile,
     caption: Option<String>,
     context: Option<wa::ContextInfo>,
 ) -> wa::Message {
+    let UploadedFile {
+        kind,
+        mime_type,
+        file_name,
+        upload,
+    } = file;
     let caption = caption.filter(|caption| !caption.is_empty());
     let mut message = wa::Message::default();
     macro_rules! fill {
@@ -238,13 +322,13 @@ pub fn file_message(
             $media.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
             $media.file_length = Some(upload.file_length);
             $media.media_key_timestamp = Some(upload.media_key_timestamp);
-            $media.mimetype = Some(file.mime_type.clone());
+            $media.mimetype = Some(mime_type);
             if let Some(context) = context {
                 $media.context_info = context.into();
             }
         }};
     }
-    match file.kind {
+    match kind {
         FileKind::Image => {
             let mut image = wa::message::ImageMessage::default();
             fill!(image);
@@ -268,8 +352,8 @@ pub fn file_message(
         FileKind::Document => {
             let mut document = wa::message::DocumentMessage::default();
             fill!(document);
-            document.file_name.clone_from(&file.file_name);
-            document.title.clone_from(&file.file_name);
+            document.file_name.clone_from(&file_name);
+            document.title = file_name;
             document.caption = caption;
             message.document_message = document.into();
         }
@@ -410,6 +494,22 @@ mod tests {
         message.image_message = image.into();
         // No path to fetch it from
         assert_eq!(MediaRef::of(&message), None);
+    }
+
+    #[test]
+    fn media_too_large_to_show_goes_as_a_file() {
+        let megabytes = |n: u64| n * 1_000_000;
+        assert_eq!(FileKind::sized("video/mp4", megabytes(64)), FileKind::Video);
+        assert_eq!(
+            FileKind::sized("video/mp4", megabytes(65)),
+            FileKind::Document
+        );
+        assert_eq!(FileKind::sized("image/png", megabytes(16)), FileKind::Image);
+        assert_eq!(
+            FileKind::sized("audio/mpeg", megabytes(17)),
+            FileKind::Document
+        );
+        assert_eq!(FileKind::sized("application/pdf", 1), FileKind::Document);
     }
 
     #[test]

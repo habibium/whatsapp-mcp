@@ -464,12 +464,15 @@ impl Act<'_> {
                     to: recipient_of(&target),
                     body: caption.clone().unwrap_or_default(),
                     extras: Extras {
-                        file: Some(OutgoingFile {
-                            kind,
-                            mime_type: mime,
-                            file_name: Some(loaded.name),
-                            data: loaded.bytes,
-                        }),
+                        file: Some(
+                            OutgoingFile {
+                                kind,
+                                mime_type: mime,
+                                file_name: Some(loaded.name),
+                                data: loaded.bytes.into(),
+                            }
+                            .into(),
+                        ),
                         ..Extras::default()
                     },
                     voice: false,
@@ -501,12 +504,15 @@ impl Act<'_> {
                     to: recipient_of(&target),
                     body: String::new(),
                     extras: Extras {
-                        file: Some(OutgoingFile {
-                            kind: FileKind::Audio,
-                            mime_type: mime.to_owned(),
-                            file_name: Some(loaded.name),
-                            data: bytes,
-                        }),
+                        file: Some(
+                            OutgoingFile {
+                                kind: FileKind::Audio,
+                                mime_type: mime.to_owned(),
+                                file_name: Some(loaded.name),
+                                data: bytes.into(),
+                            }
+                            .into(),
+                        ),
                         ..Extras::default()
                     },
                     voice: true,
