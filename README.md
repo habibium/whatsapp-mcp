@@ -179,8 +179,8 @@ A tool that changes WhatsApp asks you to confirm, unless sending is allowed. Blo
 | `get_last_interaction` | same | The latest message with a person. |
 | `search_messages` | new | Text search of messages and file names. Each word has to occur. |
 | `send_message` | same, plus `reply_to` and `mentions` | A text. `reply_to` quotes a message in that chat. `mentions` tags people in a group. |
-| `send_file` | same, plus `url` and `caption` | A picture, video, document or audio from a path or an https URL, up to 16 MB. JPEG and PNG go as pictures, MP4 as video, audio as audio, and anything else as a document. A caption is optional, and audio can't have one. |
-| `send_audio_message` | same, plus `url` | A voice note. Ogg Opus is sent as it is. Anything else is converted with FFmpeg, and refused if FFmpeg is not installed. |
+| `send_file` | same, plus `url` and `caption` | A picture, video, document or audio from a path or an https URL, up to 2 GB. JPEG and PNG go as pictures, MP4 as video, audio as audio, and anything else as a document. A picture or audio over 16 MB, or a video over 64 MB, goes as a document too. A caption is optional, and audio can't have one. |
+| `send_audio_message` | same, plus `url` | A voice note. Ogg Opus is sent as it is. Anything else is converted with FFmpeg, and refused if FFmpeg is not installed. A recording can be up to 16 MB. |
 | `download_media` | same | Saves a message's file under the data directory and returns the path. A picture or an audio file also comes back inline. |
 | `react_to_message` | new | An emoji on a message, or an empty emoji to take yours back. |
 | `edit_message` | new | Edits your own message. WhatsApp allows this for about 15 minutes. |

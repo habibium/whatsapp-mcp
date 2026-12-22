@@ -1,6 +1,6 @@
 //! The MCP server: whether WhatsApp is linked, and the tools that read it.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, pin::pin, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::{
@@ -11,14 +11,17 @@ use rmcp::{
     },
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        ServerCapabilities, ServerConfig,
+        ProgressNotificationParam, ServerCapabilities, ServerConfig,
     },
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{Instant, interval_at},
+};
 use whatsapp_rust::prelude::Client;
 
 use crate::{
@@ -245,6 +248,32 @@ impl IntoCallToolResult for GateResult {
 
 fn send_schema() -> std::sync::Arc<serde_json::Map<String, serde_json::Value>> {
     rmcp::handler::server::tool::schema_for_output::<act::SendReport>()
+}
+
+/// Runs `sending`, telling a client that asked for progress every ten seconds that it's still going.
+/// Many clients give up on a call after a minute without a word, and a large file can take longer.
+async fn still_going<T>(
+    context: &RequestContext<RoleServer>,
+    sending: impl Future<Output = T>,
+) -> T {
+    const EVERY: Duration = Duration::from_secs(10);
+    let mut sending = pin!(sending);
+    let Some(token) = context.meta.get_progress_token() else {
+        return sending.await;
+    };
+    let mut ticks = interval_at(Instant::now() + EVERY, EVERY);
+    let mut told = 0.0;
+    loop {
+        tokio::select! {
+            sent = &mut sending => return sent,
+            _ = ticks.tick() => {
+                told += 1.0;
+                let update = ProgressNotificationParam::new(token.clone(), told)
+                    .with_message("Still sending the file.");
+                let _ = context.peer.notify_progress(update).await;
+            }
+        }
+    }
 }
 
 fn gated(result: Result<act::SendReport, ToolFail>) -> Result<GateResult, CallToolResult> {
@@ -474,7 +503,7 @@ impl McpServer {
     /// Sends a file.
     #[tool(
         output_schema = send_schema(),
-        description = "Send a picture, video, document, or audio file. recipient is a phone number or a jid. media_path is a file on this computer, or url is an https address. caption is optional and cannot be set on audio. JPEG and PNG go as pictures, MP4 as video, audio as audio, and anything else as a document, up to 16 MB. Sending asks the user to confirm unless it is allowed."
+        description = "Send a picture, video, document, or audio file. recipient is a phone number or a jid. media_path is a file on this computer, or url is an https address. caption is optional and cannot be set on audio. JPEG and PNG go as pictures, MP4 as video, audio as audio, and anything else as a document. A file can be up to 2 GB; a picture or audio over 16 MB, or a video over 64 MB, goes as a document. A large file can take minutes. Sending asks the user to confirm unless it is allowed."
     )]
     async fn send_file(
         &self,
@@ -482,13 +511,13 @@ impl McpServer {
         Parameters(input): Parameters<act::SendFile>,
     ) -> Result<GateResult, CallToolResult> {
         self.require_linked()?;
-        gated(self.act(&context).send_file(input).await)
+        gated(still_going(&context, self.act(&context).send_file(input)).await)
     }
 
     /// Sends a voice note.
     #[tool(
         output_schema = send_schema(),
-        description = "Send a voice note. recipient is a phone number or a jid. media_path is a recording on this computer, or url is an https address. An Ogg Opus file is sent as a voice note. Anything else is converted with FFmpeg when it is installed, and refused with a message to install FFmpeg when it is not. Sending asks the user to confirm unless it is allowed."
+        description = "Send a voice note. recipient is a phone number or a jid. media_path is a recording on this computer, or url is an https address. An Ogg Opus file is sent as a voice note. Anything else is converted with FFmpeg when it is installed, and refused with a message to install FFmpeg when it is not. A recording can be up to 16 MB. Sending asks the user to confirm unless it is allowed."
     )]
     async fn send_audio_message(
         &self,
@@ -496,7 +525,7 @@ impl McpServer {
         Parameters(input): Parameters<act::SendAudio>,
     ) -> Result<GateResult, CallToolResult> {
         self.require_linked()?;
-        gated(self.act(&context).send_audio(input).await)
+        gated(still_going(&context, self.act(&context).send_audio(input)).await)
     }
 
     /// Reacts to a message.

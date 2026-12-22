@@ -1,9 +1,11 @@
-//! A file named by a URL. Only https on the public internet: no redirect, no proxy, and no
-//! address that isn't public. An IP is checked here, before any socket, so a private address is
+//! A file named by a URL. Only https on the public internet: no proxy, no redirect that leaves it,
+//! and no address that isn't public. An IP is checked here, before any socket, so a private address is
 //! never dialled. A name is resolved by [`PublicOnly`], which drops any answer that isn't public.
 
 use std::{
+    fs::File,
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -13,70 +15,131 @@ use reqwest::{
     header, redirect,
 };
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::AsyncWriteExt as _;
 use url::Url;
-use whatsapp_core::media::FILE_MAX;
+use whatsapp_core::media::SEND_MAX;
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// Without a byte arriving, or in all.
+const STALLED: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_hours(1);
+/// Share links often go through one or two addresses to reach the file.
+const REDIRECTS_MAX: usize = 5;
 
-/// The bytes, the media type the answer named, and the file name the path ends in.
+pub const TOO_LARGE: &str = "The file is larger than 2 GB, so it wasn't sent.";
+
+/// A downloaded file, the media type the answer named, and its name.
 pub struct Fetched {
-    /// The body, at most 16 MB.
-    pub bytes: Vec<u8>,
-    /// The `Content-Type`, without a `text/html` answer.
+    /// An unnamed temporary file, from its start.
+    pub file: File,
+    /// Its length, at most [`SEND_MAX`].
+    pub size: u64,
+    /// The `Content-Type`.
     pub mime: Option<String>,
-    /// The last path segment, percent-decoded.
+    /// From `Content-Disposition`, or else the end of the address the file came from.
     pub name: Option<String>,
 }
 
-/// The file at `address`.
+/// Downloads the file at `address` to disk.
 ///
 /// # Errors
-/// The address isn't public https, doesn't answer with a file, or answers with more than 16 MB.
+/// The address isn't public https, or leads to one that isn't, doesn't answer with a file, or
+/// answers with more than [`SEND_MAX`] bytes.
 pub async fn file(address: &str) -> Result<Fetched, String> {
     let url = public_https(address)?;
-    let name = url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .filter(|name| !name.is_empty())
-        .map(percent_decoded);
     let unreachable = |why: &str| format!("The file couldn't be fetched: {why}.");
-    let mut response =
-        http()?.get(url).send().await.map_err(|_| {
-            unreachable("the address didn't answer, or isn't on the public internet")
-        })?;
+    let mut response = http()?.get(url).send().await.map_err(|error| {
+        unreachable(if error.is_redirect() {
+            "it redirects too many times, or somewhere that isn't on the public internet"
+        } else {
+            "the address didn't answer, or isn't on the public internet"
+        })
+    })?;
     let status = response.status();
-    if status.is_redirection() {
-        return Err(unreachable(
-            "it redirects elsewhere; give the address it leads to",
-        ));
-    }
     if !status.is_success() {
         return Err(unreachable(&format!("it answered {status}")));
     }
     if response
         .content_length()
-        .is_some_and(|length| length > FILE_MAX as u64)
+        .is_some_and(|length| length > SEND_MAX)
     {
-        return Err("The file is larger than 16 MB, so it wasn't sent.".to_owned());
+        return Err(TOO_LARGE.to_owned());
     }
+    let name = response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| disposition_name(&String::from_utf8_lossy(value.as_bytes())))
+        .or_else(|| address_name(response.url()));
     let mime = response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .filter(|mime| !mime.starts_with("text/html"));
-    let mut bytes = Vec::new();
+        .map(str::to_owned);
+    if is_web_page(mime.as_deref(), name.as_deref()) {
+        return Err(
+            "The address gives a web page, not a file. A share link may need its direct \
+             download address."
+                .to_owned(),
+        );
+    }
+    let unsaved = |_| "The file couldn't be saved while it downloaded.".to_owned();
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(unsaved)?);
+    let mut size = 0_u64;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| unreachable("the download broke off"))?
     {
-        if bytes.len().saturating_add(chunk.len()) > FILE_MAX {
-            return Err("The file is larger than 16 MB, so it wasn't sent.".to_owned());
+        size = size.saturating_add(chunk.len() as u64);
+        if size > SEND_MAX {
+            return Err(TOO_LARGE.to_owned());
         }
-        bytes.extend_from_slice(&chunk);
+        file.write_all(&chunk).await.map_err(unsaved)?;
     }
-    Ok(Fetched { bytes, mime, name })
+    file.flush().await.map_err(unsaved)?;
+    if size == 0 {
+        return Err("The address answered with an empty file, so it wasn't sent.".to_owned());
+    }
+    Ok(Fetched {
+        file: file.into_std().await,
+        size,
+        mime: mime.filter(|mime| !mime.starts_with("text/html")),
+        name,
+    })
+}
+
+/// Whether an answer is a page to look at, as a share link's often is, unless a page was asked for.
+fn is_web_page(mime: Option<&str>, name: Option<&str>) -> bool {
+    mime.is_some_and(|mime| mime.starts_with("text/html"))
+        && !name
+            .and_then(|name| Path::new(name).extension())
+            .is_some_and(|end| end.eq_ignore_ascii_case("html") || end.eq_ignore_ascii_case("htm"))
+}
+
+/// The name a `Content-Disposition` gives, `filename*` before `filename`.
+fn disposition_name(value: &str) -> Option<String> {
+    let parameter = |wanted: &str| {
+        value.split(';').skip(1).find_map(|part| {
+            let (name, value) = part.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case(wanted)
+                .then(|| value.trim().trim_matches('"').to_owned())
+        })
+    };
+    let extended = parameter("filename*").and_then(|value| {
+        let encoded = value.splitn(3, '\'').nth(2)?;
+        Some(percent_decoded(encoded))
+    });
+    extended.or_else(|| parameter("filename")).and_then(|name| {
+        let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    })
+}
+
+fn address_name(url: &Url) -> Option<String> {
+    url.path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|name| !name.is_empty())
+        .map(percent_decoded)
 }
 
 /// Accepts a public https URL and nothing else. No network.
@@ -102,11 +165,17 @@ pub fn public_https(address: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Whether to follow a redirect to `url` after `followed` others. The address is the server's word
+/// from here on, so it's held to the same rules as the one given.
+fn may_follow(followed: usize, url: &Url) -> bool {
+    followed <= REDIRECTS_MAX && public_https(url.as_str()).is_ok()
+}
+
 fn blocked_name(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host == "localhost"
         || host.ends_with(".localhost")
-        || std::path::Path::new(&host)
+        || Path::new(&host)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
 }
@@ -133,9 +202,17 @@ fn http() -> Result<&'static reqwest::Client, String> {
     let built = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(concat!("whatsapp-mcp/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(STALLED)
         .timeout(TIMEOUT)
         .https_only(true)
-        .redirect(redirect::Policy::none())
+        .redirect(redirect::Policy::custom(|attempt| {
+            if may_follow(attempt.previous().len(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("not public, or too many redirects")
+            }
+        }))
         .no_proxy()
         .dns_resolver(Arc::new(PublicOnly))
         .build()
@@ -208,6 +285,50 @@ mod tests {
         assert!(!is_public(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
         assert!(!is_public(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(!is_public("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_redirect_goes_only_to_a_public_https_address() {
+        let to = |address: &str| may_follow(1, &Url::parse(address).unwrap());
+        assert!(to("https://example.com/file"));
+        assert!(!to("http://example.com/file"));
+        assert!(!to("https://127.0.0.1/file"));
+        assert!(!to("https://[::1]/file"));
+        assert!(!to("https://metadata.localhost/"));
+        let public = Url::parse("https://example.com/file").unwrap();
+        assert!(may_follow(REDIRECTS_MAX, &public));
+        assert!(!may_follow(REDIRECTS_MAX + 1, &public));
+    }
+
+    #[test]
+    fn a_file_is_named_by_the_answer_first() {
+        let name = |value: &str| disposition_name(value);
+        assert_eq!(
+            name("attachment; filename=\"report 1.pdf\"").as_deref(),
+            Some("report 1.pdf")
+        );
+        assert_eq!(
+            name("attachment; filename=\"r.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf")
+                .as_deref(),
+            Some("résumé.pdf")
+        );
+        assert_eq!(
+            name("attachment; filename=\"../../etc/passwd\"").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(name("inline"), None);
+        assert_eq!(name("attachment; filename=\"\""), None);
+        let url = Url::parse("https://example.com/a/my%20file.zip?dl=1").unwrap();
+        assert_eq!(address_name(&url).as_deref(), Some("my file.zip"));
+    }
+
+    #[test]
+    fn a_share_page_isn_t_taken_for_the_file() {
+        let page = Some("text/html; charset=utf-8");
+        assert!(is_web_page(page, Some("report.pdf")));
+        assert!(is_web_page(page, None));
+        assert!(!is_web_page(page, Some("Index.HTML")));
+        assert!(!is_web_page(Some("application/pdf"), None));
     }
 
     #[test]

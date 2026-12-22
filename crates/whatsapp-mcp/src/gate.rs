@@ -428,7 +428,7 @@ fn stamp(at: DateTime<Utc>) -> String {
 
 /// A file's size for a confirmation dialog.
 #[must_use]
-pub fn size_text(bytes: usize) -> String {
+pub fn size_text(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }

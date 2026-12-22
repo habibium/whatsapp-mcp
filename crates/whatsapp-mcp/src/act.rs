@@ -1,6 +1,10 @@
 //! The tools that send or change WhatsApp. Each one goes through [`crate::gate`] first.
 
-use std::path::Path;
+use std::{
+    io::{self, Read as _, Seek as _},
+    path::Path,
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use rmcp::{
@@ -12,13 +16,15 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::{io::AsyncReadExt as _, sync::Mutex};
+use tokio_util::io::ReaderStream;
 use whatsapp_core::{
-    media::{FILE_MAX, FileKind, OutgoingFile},
+    media::{FILE_MAX, FileData, FileKind, OutgoingFile, SEND_MAX},
     message::Chat,
     send::{Extras, Quote, ReactTarget, Recipient, SendFailure},
     tags,
 };
+use whatsapp_rust::futures::StreamExt as _;
 
 use crate::{
     audio::{self, AudioPlan},
@@ -30,6 +36,12 @@ use crate::{
     store::{self, Store},
     wa::{ActError, Delivery, Op, Outcome, Presence, Sender},
 };
+
+/// How much of a file's start tells what it is.
+const HEAD: usize = 4096;
+/// How much of a file is read at a time.
+const PART: usize = 1024 * 1024;
+const VOICE_TOO_LARGE: &str = "A voice note can be at most 16 MB, so it wasn't sent.";
 
 /// A refusal, or a send WhatsApp rejected or didn't confirm.
 #[derive(Debug)]
@@ -386,10 +398,58 @@ enum Target {
     Group(String),
 }
 
+/// A file to send, still on disk.
 struct Loaded {
     name: String,
     mime: String,
-    bytes: Vec<u8>,
+    size: u64,
+    file: std::fs::File,
+}
+
+impl Loaded {
+    fn new(
+        name: String,
+        hint: Option<&str>,
+        size: u64,
+        mut file: std::fs::File,
+    ) -> io::Result<Self> {
+        let mut head = [0; HEAD];
+        let read = fill(&mut file, &mut head)?;
+        file.rewind()?;
+        let mime = mime_of(&name, &head[..read], hint);
+        Ok(Self {
+            name,
+            mime,
+            size,
+            file,
+        })
+    }
+
+    fn into_data(self) -> FileData {
+        let file = tokio::fs::File::from_std(self.file);
+        FileData::Parts {
+            size: self.size,
+            parts: ReaderStream::with_capacity(file, PART).boxed(),
+        }
+    }
+
+    /// All of it, for what works on a recording or a picture in memory. `too_large` answers one
+    /// over 16 MB.
+    async fn into_bytes(self, too_large: &str) -> Result<Vec<u8>, ToolFail> {
+        let limit = FILE_MAX as u64;
+        let mut bytes = Vec::new();
+        if self.size <= limit {
+            tokio::fs::File::from_std(self.file)
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| sentence(format!("Couldn't read {}.", self.name)))?;
+        }
+        if self.size > limit || bytes.len() > FILE_MAX {
+            return Err(sentence(too_large));
+        }
+        Ok(bytes)
+    }
 }
 
 const fn one() -> u32 {
@@ -439,8 +499,8 @@ impl Act<'_> {
         let target = parse_recipient(&input.recipient)?;
         self.will_send(Class::Send, &allow_key(&target))?;
         let loaded = load_source(input.media_path.as_deref(), input.url.as_deref()).await?;
-        let mime = mime_of(&loaded.name, &loaded.bytes, Some(&loaded.mime));
-        let kind = FileKind::of(bare_mime(&mime));
+        let mime = loaded.mime.clone();
+        let kind = FileKind::sized(bare_mime(&mime), loaded.size);
         let caption = input.caption.filter(|caption| !caption.trim().is_empty());
         if kind == FileKind::Audio && caption.is_some() {
             return Err(sentence(
@@ -452,9 +512,10 @@ impl Act<'_> {
             &label,
             &loaded.name,
             &mime,
-            &gate::size_text(loaded.bytes.len()),
+            &gate::size_text(loaded.size),
             caption.as_deref(),
         );
+        let file_name = Some(loaded.name.clone());
         let outcome = self
             .go(
                 Class::Send,
@@ -468,8 +529,8 @@ impl Act<'_> {
                             OutgoingFile {
                                 kind,
                                 mime_type: mime,
-                                file_name: Some(loaded.name),
-                                data: loaded.bytes.into(),
+                                file_name,
+                                data: loaded.into_data(),
                             }
                             .into(),
                         ),
@@ -491,10 +552,11 @@ impl Act<'_> {
         let target = parse_recipient(&input.recipient)?;
         self.will_send(Class::Send, &allow_key(&target))?;
         let loaded = load_source(input.media_path.as_deref(), input.url.as_deref()).await?;
-        let bytes = prepare_voice(loaded.bytes).await?;
+        let name = loaded.name.clone();
+        let bytes = prepare_voice(loaded.into_bytes(VOICE_TOO_LARGE).await?).await?;
         let label = self.label(&target).await?;
         let mime = "audio/ogg; codecs=opus";
-        let prompt = gate::voice_prompt(&label, &loaded.name, mime, &gate::size_text(bytes.len()));
+        let prompt = gate::voice_prompt(&label, &name, mime, &gate::size_text(bytes.len() as u64));
         let outcome = self
             .go(
                 Class::Send,
@@ -508,7 +570,7 @@ impl Act<'_> {
                             OutgoingFile {
                                 kind: FileKind::Audio,
                                 mime_type: mime.to_owned(),
-                                file_name: Some(loaded.name),
+                                file_name: Some(name),
                                 data: bytes.into(),
                             }
                             .into(),
@@ -1013,8 +1075,9 @@ impl Act<'_> {
         self.will_send(Class::Send, &allow_key(&target))?;
         let picture = match input.picture {
             Some(path) => {
-                let loaded = load_path(Path::new(&path))?;
-                let bytes = loaded.bytes;
+                let bytes = load_path(Path::new(&path))?
+                    .into_bytes("A group picture can be at most 16 MB, so it wasn't changed.")
+                    .await?;
                 let jpeg =
                     tokio::task::spawn_blocking(move || whatsapp_core::picture::prepare(&bytes))
                         .await
@@ -1334,22 +1397,11 @@ impl Act<'_> {
             Verdict::Ask => self.confirm(prompt).await?,
             Verdict::Open => {}
         }
+        // Before its turn, so a long upload doesn't hold up other messages
+        self.next_send().await?;
+        let op = self.sender.upload(op).await.map_err(from_act)?;
         let _guard = self.send_lock.lock().await;
-        let now = Utc::now();
-        let counts = self
-            .store
-            .send_counts(now.timestamp_millis())
-            .await
-            .map_err(|_| store_failed())?;
-        let windows = windows_of(counts);
-        let wait = gate::next_send(
-            now,
-            windows,
-            self.config.max_sends_per_minute,
-            self.config.max_sends_per_day,
-            self.gap.duration(),
-        )
-        .map_err(|block| ToolFail::Sentence(block.message()))?;
+        let wait = self.next_send().await?;
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
@@ -1358,6 +1410,24 @@ impl Act<'_> {
             .await
             .map_err(|_| store_failed())?;
         self.sender.perform(op).await.map_err(from_act)
+    }
+
+    /// How long the next message has to wait, or why it can't go out at all.
+    async fn next_send(&self) -> Result<Duration, ToolFail> {
+        let now = Utc::now();
+        let counts = self
+            .store
+            .send_counts(now.timestamp_millis())
+            .await
+            .map_err(|_| store_failed())?;
+        gate::next_send(
+            now,
+            windows_of(counts),
+            self.config.max_sends_per_minute,
+            self.config.max_sends_per_day,
+            self.gap.duration(),
+        )
+        .map_err(|block| ToolFail::Sentence(block.message()))
     }
 
     async fn confirm(&self, prompt: &str) -> Result<(), ToolFail> {
@@ -1875,47 +1945,47 @@ async fn load_source(path: Option<&str>, url: Option<&str>) -> Result<Loaded, To
         (None, Some(url)) => {
             let fetched = fetch::file(url).await.map_err(sentence)?;
             let name = fetched.name.unwrap_or_else(|| "file".to_owned());
-            let mime = fetched
-                .mime
-                .unwrap_or_else(|| mime_of(&name, &fetched.bytes, None));
-            if fetched.bytes.len() > FILE_MAX {
-                return Err(sentence(
-                    "The file is larger than 16 MB, so it wasn't sent.",
-                ));
-            }
-            Ok(Loaded {
-                name,
-                mime,
-                bytes: fetched.bytes,
-            })
+            Loaded::new(name, fetched.mime.as_deref(), fetched.size, fetched.file)
+                .map_err(|_| sentence("Couldn't read the downloaded file."))
         }
     }
 }
 
 fn load_path(path: &Path) -> Result<Loaded, ToolFail> {
-    let meta = std::fs::metadata(path)
-        .map_err(|_| sentence(format!("Couldn't open {}. Check the path.", path.display())))?;
-    if meta.len() > FILE_MAX as u64 {
-        return Err(sentence(
-            "The file is larger than 16 MB, so it wasn't sent.",
-        ));
+    let unopened = |_| sentence(format!("Couldn't open {}. Check the path.", path.display()));
+    let file = std::fs::File::open(path).map_err(unopened)?;
+    let meta = file.metadata().map_err(unopened)?;
+    if !meta.is_file() {
+        return Err(sentence(format!("{} isn't a file.", path.display())));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|_| sentence(format!("Couldn't read {}. Check the path.", path.display())))?;
+    if meta.len() > SEND_MAX {
+        return Err(sentence(fetch::TOO_LARGE));
+    }
+    if meta.len() == 0 {
+        return Err(sentence("The file is empty, so it wasn't sent."));
+    }
     let name = path.file_name().map_or_else(
         || "file".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let mime = mime_of(&name, &bytes, None);
-    Ok(Loaded { name, mime, bytes })
+    Loaded::new(name, None, meta.len(), file).map_err(unopened)
+}
+
+/// Reads into `buffer` until it's full or the file ends, giving how much it read.
+fn fill(file: &mut std::fs::File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
 }
 
 async fn prepare_voice(bytes: Vec<u8>) -> Result<Vec<u8>, ToolFail> {
-    if bytes.len() > FILE_MAX {
-        return Err(sentence(
-            "The file is larger than 16 MB, so it wasn't sent.",
-        ));
-    }
     let ffmpeg = audio::ffmpeg_on_path(std::env::var("PATH").ok().as_deref());
     match audio::audio_plan(audio::is_ogg_opus(&bytes), ffmpeg) {
         AudioPlan::Send => Ok(bytes),
@@ -1926,9 +1996,7 @@ async fn prepare_voice(bytes: Vec<u8>) -> Result<Vec<u8>, ToolFail> {
                 .map_err(|_| sentence(audio::ffmpeg_needed()))?
                 .map_err(sentence)?;
             if converted.len() > FILE_MAX {
-                return Err(sentence(
-                    "The file is larger than 16 MB, so it wasn't sent.",
-                ));
+                return Err(sentence(VOICE_TOO_LARGE));
             }
             Ok(converted)
         }
@@ -1998,6 +2066,58 @@ mod tests {
             serde_json::from_str(r#"{"recipient":"15551230000","media_path":"/tmp/a.ogg"}"#)
                 .unwrap();
         assert_eq!(audio.media_path.as_deref(), Some("/tmp/a.ogg"));
+    }
+
+    fn temporary(name: &str, contents: &[u8], length: u64) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("whatsapp-mcp-{}-{name}", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, contents).unwrap();
+        file.set_len(length).unwrap();
+        path
+    }
+
+    fn told(result: Result<Loaded, ToolFail>) -> String {
+        match result {
+            Err(ToolFail::Sentence(text)) => text,
+            _ => panic!("the file should have been refused"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_read_from_disk_in_parts() {
+        let mut contents = b"\x89PNG\r\n\x1a\n".to_vec();
+        contents.extend((0..=u8::MAX).cycle().take(PART * 2 + 5));
+        let path = temporary("photo.bin", &contents, contents.len() as u64);
+        let loaded = load_path(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.mime, "image/png");
+        assert_eq!(loaded.size, contents.len() as u64);
+        let FileData::Parts { size, mut parts } = loaded.into_data() else {
+            panic!("a file on disk is read in parts");
+        };
+        assert_eq!(size, contents.len() as u64);
+        let mut read = Vec::new();
+        while let Some(part) = parts.next().await {
+            read.extend_from_slice(&part.unwrap());
+        }
+        assert_eq!(read, contents);
+    }
+
+    #[tokio::test]
+    async fn what_cant_be_sent_is_refused_before_it_is_read() {
+        let directory = told(load_path(&std::env::temp_dir()));
+        assert!(directory.contains("isn't a file") || directory.contains("Couldn't open"));
+        assert!(told(load_path(Path::new("/no/such/file"))).contains("Check the path"));
+
+        let empty = temporary("empty.txt", b"", 0);
+        assert!(told(load_path(&empty)).contains("empty"));
+        std::fs::remove_file(&empty).unwrap();
+
+        let recording = temporary("long.ogg", b"OggS", FILE_MAX as u64 + 1);
+        let loaded = load_path(&recording).unwrap();
+        std::fs::remove_file(&recording).unwrap();
+        let refused = loaded.into_bytes(VOICE_TOO_LARGE).await;
+        assert!(matches!(refused, Err(ToolFail::Sentence(text)) if text == VOICE_TOO_LARGE));
     }
 
     #[test]

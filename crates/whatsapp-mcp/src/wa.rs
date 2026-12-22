@@ -7,9 +7,9 @@ use whatsapp_core::{
     media::MediaRef,
     message::{Chat, Kind, chat_of_jid},
     send::{
-        self, Extras, Recipient, SendFailure, acknowledged, confirmed, contact_message,
+        self, Attached, Extras, Recipient, SendFailure, acknowledged, confirmed, contact_message,
         edit_message, location_message, react_and_confirm, registered, revoke_message,
-        send_and_confirm, send_voice_and_confirm,
+        send_and_confirm, send_voice_and_confirm, upload_file,
     },
 };
 use whatsapp_rust::{
@@ -340,6 +340,9 @@ pub struct BlockedContact {
 
 /// Sends and changes WhatsApp. Tests use a fake.
 pub trait Sender: Send + Sync {
+    /// Takes the file `op` sends, if it has one, to WhatsApp, so the message itself goes out at once.
+    fn upload(&self, op: Op) -> BoxFuture<'_, Result<Op, ActError>>;
+
     /// Runs `op`.
     fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>>;
 }
@@ -452,6 +455,38 @@ impl Live {
 }
 
 impl Sender for Live {
+    fn upload(&self, op: Op) -> BoxFuture<'_, Result<Op, ActError>> {
+        Box::pin(async move {
+            let Op::Send {
+                to,
+                body,
+                extras:
+                    Extras {
+                        quote,
+                        mentions,
+                        file: Some(Attached::File(file)),
+                    },
+                voice,
+                reply_to,
+            } = op
+            else {
+                return Ok(op);
+            };
+            let file = upload_file(&*self.client().await?, file).await?;
+            Ok(Op::Send {
+                to,
+                body,
+                extras: Extras {
+                    quote,
+                    mentions,
+                    file: Some(file.into()),
+                },
+                voice,
+                reply_to,
+            })
+        })
+    }
+
     fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
         Box::pin(self.run(op))
     }
@@ -462,6 +497,10 @@ impl Sender for Live {
 pub struct Disconnected;
 
 impl Sender for Disconnected {
+    fn upload(&self, _op: Op) -> BoxFuture<'_, Result<Op, ActError>> {
+        Box::pin(async { Err(ActError::Send(SendFailure::Offline)) })
+    }
+
     fn perform(&self, _op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
         Box::pin(async { Err(ActError::Send(SendFailure::Offline)) })
     }
@@ -512,6 +551,10 @@ impl Recorder {
 
 #[cfg(test)]
 impl Sender for Recorder {
+    fn upload(&self, op: Op) -> BoxFuture<'_, Result<Op, ActError>> {
+        Box::pin(async { Ok(op) })
+    }
+
     fn perform(&self, op: Op) -> BoxFuture<'_, Result<Outcome, ActError>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Op::UpdateGroup {
