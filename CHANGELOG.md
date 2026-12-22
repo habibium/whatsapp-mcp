@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0] - 2026-12-22
+
+### Features
+
+- whatsapp-core sends a file in parts, up to 2 GB, and can upload one before its message (389de5d)
+- whatsapp-mcp sends files of up to 2 GB from disk or a link, and follows a link that redirects (a4434a6)
+
+### Bug Fixes
+
+- The Homebrew formula reads its version from the download URL (e2a1bff)
+- whatsapp-mcp sends a PDF, an Office file or a ZIP under its own type (45bfb34)
+
+### Maintenance
+
+- Seeding waits for the server's database lock (46f8a91)
+
 ## [0.2.0] - 2026-12-13
 
 ### Features

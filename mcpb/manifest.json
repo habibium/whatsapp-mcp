@@ -3,7 +3,7 @@
   "manifest_version": "0.3",
   "name": "whatsapp-mcp",
   "display_name": "WhatsApp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Link your own WhatsApp and serve it to AI apps on this computer",
   "long_description": "Links WhatsApp as a device on this computer and serves it over MCP. Two apps share one connection. Sending asks you to confirm unless you change it here.",
   "author": {

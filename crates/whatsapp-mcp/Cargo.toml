@@ -38,7 +38,7 @@ url = "2"
 webpki-roots = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "tracing-log"] }
-whatsapp-core = { path = "../whatsapp-core", version = "0.2.0", features = ["schemars"] }
+whatsapp-core = { path = "../whatsapp-core", version = "0.3.0", features = ["schemars"] }
 whatsapp-rust = { version = "0.8.0", default-features = false, features = ["tokio-runtime", "tokio-transport", "ureq-client"] }
 whatsapp-rust-sqlite-storage = { version = "0.8.0", default-features = false, features = ["bundled-sqlite"] }
 
