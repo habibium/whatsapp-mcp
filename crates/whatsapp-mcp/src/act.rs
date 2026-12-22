@@ -2010,6 +2010,9 @@ fn mime_of(name: &str, bytes: &[u8], hinted: Option<&str>) -> String {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return "image/png".to_owned();
     }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf".to_owned();
+    }
     if audio::is_ogg_opus(bytes) {
         return "audio/ogg".to_owned();
     }
@@ -2039,6 +2042,18 @@ fn extension_mime(name: &str) -> &'static str {
         Some("m4a") => "audio/mp4",
         Some("aac") => "audio/aac",
         Some("amr") => "audio/amr",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
 }
@@ -2081,6 +2096,18 @@ mod tests {
             Err(ToolFail::Sentence(text)) => text,
             _ => panic!("the file should have been refused"),
         }
+    }
+
+    #[test]
+    fn a_file_s_start_then_its_name_say_its_type() {
+        let word = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        assert_eq!(mime_of("scan", b"%PDF-1.7", None), "application/pdf");
+        assert_eq!(mime_of("Report.DOCX", b"PK", None), word);
+        assert_eq!(
+            mime_of("photo.txt", b"\x89PNG\r\n\x1a\n", None),
+            "image/png"
+        );
+        assert_eq!(mime_of("notes", b"hello", None), "application/octet-stream");
     }
 
     #[tokio::test]
